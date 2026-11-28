@@ -8,6 +8,8 @@ for (const name of (await readdir(new URL('../migrations/', import.meta.url))).s
 const DB = {prepare(query) { let args = []; return {bind(...values) { args = values; return this },async first() { return sql.prepare(query).get(...args) },async all() { return {results:sql.prepare(query).all(...args)} },async raw() { const s=sql.prepare(query);s.setReturnArrays(true);return s.all(...args) },async run() { return {meta:{changes:sql.prepare(query).run(...args).changes}} }} },async batch(statements) { return Promise.all(statements.map(s=>s.run())) }};
 async function call(path, method='GET', body, auth=true) { return worker.fetch(new Request('https://bloom.test/api'+path,{method,headers:auth?{authorization:'Bearer test-only-fixture-key'}:{},body:body?JSON.stringify(body):undefined}),{DB}) }
 test('D1 migration and API retain review timing and reject invalid ratings', async () => {
+ assert.equal((await call('/claim','POST',{key:['a','b','c','d','e','f','g','h','i','j','k','l']},false)).status,400);
+ assert.equal((await call('/claim','POST',{key:'            '},false)).status,400);
  assert.equal((await call('/claim','POST',{key:'test-only-fixture-key'},false)).status,200);
  assert.equal((await call('/history','GET',null,false)).status,401);
  const added=await (await call('/cards','POST',{cards:[{id:'testcard',topic:'Test',q:'Question?',a:'Answer'}]})).json();assert.equal(added.added.length,1);
@@ -46,4 +48,67 @@ test('MCP smoke: discovery, rules, validation, add and in-place edit through the
   const res=await worker.fetch(new Request('https://bloom.test/mcp',{method,headers:{authorization:'Bearer test-only-fixture-key',accept:'text/event-stream'}}),{DB});
   assert.equal(res.status,405);assert.equal(res.headers.get('allow'),'POST');
  }
+});
+
+test('API validation: stats/wager merge, card batch safety, PATCH normalization, rename DAG & LIKE escaping', async () => {
+ // Invalid stats payload returns 400 instead of 500.
+ assert.equal((await worker.fetch(new Request('https://bloom.test/api/stats',{method:'PUT',headers:{authorization:'Bearer test-only-fixture-key'},body:'not-json'}),{DB})).status,400);
+
+ // Stats whitelist strips unexpected keys and timestamped wager preserves XP deduction.
+ const s1=await (await call('/stats','PUT',{xp:500,streak:3,wager:null,statsAt:1000,cards:{evil:true},outbox:['bad']})).json();
+ assert.equal(s1.xp,500); assert.equal(s1.cards,undefined); assert.equal(s1.outbox,undefined);
+ const s2=await (await call('/stats','PUT',{xp:400,streak:3,wager:{stake:100,payout:300,startStreak:3},statsAt:2000})).json();
+ assert.equal(s2.xp,400); assert.deepEqual(s2.wager,{stake:100,payout:300,startStreak:3});
+ // Stale device stats cannot overwrite newer server stats.
+ const s3=await (await call('/stats','PUT',{xp:500,streak:3,wager:null,statsAt:1000})).json();
+ assert.equal(s3.xp,400); assert.equal(s3.wager.stake,100);
+
+ // POST /reviews rejects missing or invalid FSRS state with 400 instead of 500.
+ assert.equal((await call('/reviews','POST',[{id:'testcard',ts:5000,grade:3}])).status,400);
+ assert.equal((await call('/reviews','POST',[{id:'testcard',ts:5000,grade:3,state:{s:NaN,d:5,last:5000,due:9000,reps:1,lapses:0}}])).status,400);
+
+ // POST /cards handles duplicate IDs in the same batch and non-string/null entries without 500.
+ const batch=await (await call('/cards','POST',{cards:[
+  null,
+  {topic:'Misc',q:123,a:'bad'},
+  {id:'dupbatch01',topic:'Misc',q:'First dup id?',a:'One'},
+  {id:'dupbatch01',topic:'Misc',q:'Second dup id?',a:'Two'},
+ ]})).json();
+ assert.equal(batch.added.length,1);
+ assert.equal(batch.skipped.length,3);
+ assert.equal(batch.skipped[2].reason,'already added');
+
+ // PATCH normalizes topic delimiters and rejects blank required fields.
+ assert.equal((await call('/cards/dupbatch01','PATCH',{q:'   '})).status,400);
+ assert.equal((await call('/cards/dupbatch01','PATCH',{topic:'   '})).status,400);
+ assert.equal((await call('/cards/dupbatch01','PATCH',{topic:'Science / Physics'})).status,200);
+ const patched=await (await call('/cards?topic=Science')).json();
+ assert.equal(patched.find(c=>c.id==='dupbatch01')?.topic,'Science › Physics');
+
+ // SQL LIKE wildcards (% and _) in topic names do not match or corrupt unrelated topics.
+ await call('/cards','POST',{cards:[
+  {id:'wildpct1',topic:'100%',q:'Literal percent?',a:'Yes'},
+  {id:'wildpct2',topic:'100% › Sub',q:'Sub percent?',a:'Yes'},
+  {id:'wildoth1',topic:'1000 › Other',q:'Unrelated topic?',a:'No'},
+ ]});
+ const pctCards=await (await call('/cards?topic='+encodeURIComponent('100%'))).json();
+ assert.deepEqual(pctCards.map(c=>c.id).sort(),['wildpct1','wildpct2']);
+ const ren=await (await call('/topics/rename','POST',{from:'100%',to:'Full'})).json();
+ assert.equal(ren.moved,2);
+ const afterRen=await (await call('/cards')).json();
+ assert.equal(afterRen.find(c=>c.id==='wildoth1')?.topic,'1000 › Other');
+ assert.equal(afterRen.find(c=>c.id==='wildpct2')?.topic,'Full › Sub');
+
+ // Rename rejects merging topics that would break the prerequisite DAG (self-loop or cycle).
+ await call('/cards','POST',{cards:[
+  {id:'dag_a1',topic:'DagA',q:'QA?',a:'A'},
+  {id:'dag_b1',topic:'DagB',q:'QB?',a:'B'},
+  {id:'dag_c1',topic:'DagC',q:'QC?',a:'C'},
+ ]});
+ assert.equal((await call('/links','POST',{links:[{topic:'DagB',requires:'DagA'},{topic:'DagC',requires:'DagB'}]})).status,201);
+ assert.equal((await call('/topics/rename','POST',{from:'DagA',to:'DagB'})).status,409);
+ assert.equal((await call('/topics/rename','POST',{from:'DagC',to:'DagA'})).status,409);
+ // Cards and links remain intact after rejected rename.
+ const dagCards=await (await call('/cards?topic=DagA')).json();
+ assert.equal(dagCards.length,1);
 });

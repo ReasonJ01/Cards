@@ -15,14 +15,21 @@ const fmtPct = v => v == null ? '—' : v + '%';
 const compact = n => n >= 1e4 ? (n / 1e3).toFixed(0) + 'K' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'K' : String(n);
 const dayKey = t => { const d = new Date(t); return d.getFullYear() * 1e4 + (d.getMonth() + 1) * 100 + d.getDate() };
 const startOfDay = t => { const d = new Date(t); d.setHours(0, 0, 0, 0); return +d };
+export const addDays = (t, n) => { const d = new Date(t); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() + n); return +d };
+export const diffDays = (a, b) => {
+  const da = new Date(a), db = new Date(b);
+  return Math.round((Date.UTC(db.getFullYear(), db.getMonth(), db.getDate()) - Date.UTC(da.getFullYear(), da.getMonth(), da.getDate())) / DAY);
+};
 const dateLabel = t => new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
 const niceMax = v => { if (v <= 4) return 4; const p = 10 ** Math.floor(Math.log10(v)), m = v / p; return (m <= 2 ? 2 : m <= 5 ? 5 : 10) * p };
 
 let filter = { days: 30, topic: '' }, history = null, tips = [], hideTip = () => {};
 // Registered once: any tap outside a mark, any scroll, or leaving the page hides the tooltip.
-addEventListener('pointerdown', e => { if (!e.target.closest?.('[data-tip]')) hideTip() }, true);
-addEventListener('scroll', () => hideTip(), { passive: true, capture: true });
-addEventListener('blur', () => hideTip());
+if (typeof addEventListener === 'function') {
+  addEventListener('pointerdown', e => { if (!e.target.closest?.('[data-tip]')) hideTip() }, true);
+  addEventListener('scroll', () => hideTip(), { passive: true, capture: true });
+  addEventListener('blur', () => hideTip());
+}
 
 export async function stats(ctx) {
   const { app, api } = ctx;
@@ -39,7 +46,9 @@ export async function stats(ctx) {
 // whether it counts toward retention (a scheduled review ≥ 1 day later).
 function analyse(ctx) {
   const now = Date.now(), cards = ctx.cards(), states = ctx.states();
-  const log = [...history, ...ctx.outbox().map(o => [o.id, o.ts, o.grade])].sort((a, b) => a[1] - b[1]);
+  const merged = new Map(history.map(r => [JSON.stringify(r.slice(0, 3)), r]));
+  for (const o of ctx.outbox()) merged.set(JSON.stringify([o.id, o.ts, o.grade]), [o.id, o.ts, o.grade]);
+  const log = [...merged.values()].sort((a, b) => a[1] - b[1]);
   const byId = new Map(cards.map(c => [c.id, c]));
   const inScope = id => !filter.topic || (byId.has(id) && ctx.inTopic(byId.get(id), filter.topic));
   const last = new Map(), rows = [];
@@ -49,7 +58,7 @@ function analyse(ctx) {
     const elapsed = prev == null ? null : (ts - prev) / DAY;
     rows.push({ id, ts, grade, first: prev == null, elapsed, counts: elapsed != null && elapsed >= 1 });
   }
-  const from = filter.days ? startOfDay(now) - (filter.days - 1) * DAY : (rows[0]?.ts ?? now);
+  const from = filter.days ? addDays(now, -(filter.days - 1)) : (rows[0]?.ts ?? now);
   const range = rows.filter(r => r.ts >= from);
   const scoped = cards.filter(c => ctx.inTopic(c, filter.topic));
   return { now, from, rows, range, scoped, states, byId };
@@ -64,15 +73,15 @@ function render(ctx) {
   const graded = range.filter(r => r.counts), ok = graded.filter(r => r.grade > 1);
   const young = graded.filter(r => r.elapsed < MATURE), mature = graded.filter(r => r.elapsed >= MATURE);
   const days = new Set(range.map(r => dayKey(r.ts)));
-  const spanDays = Math.max(1, Math.round((startOfDay(now) - startOfDay(from)) / DAY) + 1);
+  const spanDays = Math.max(1, diffDays(from, now) + 1);
   const allDays = [...new Set(rows.map(r => startOfDay(r.ts)))].sort((a, b) => a - b);
   let longest = 0, run = 0;
-  allDays.forEach((d, i) => { run = i && Math.round((d - allDays[i - 1]) / DAY) === 1 ? run + 1 : 1; longest = Math.max(longest, run) });
+  allDays.forEach((d, i) => { run = i && diffDays(allDays[i - 1], d) === 1 ? run + 1 : 1; longest = Math.max(longest, run) });
   // Current streak counts back from today, or from yesterday if today has no reviews yet.
   const daySet = new Set(allDays);
   let current = 0, d = startOfDay(now);
-  if (!daySet.has(d)) d -= DAY;
-  while (daySet.has(d)) { current++; d -= DAY }
+  if (!daySet.has(d)) d = addDays(d, -1);
+  while (daySet.has(d)) { current++; d = addDays(d, -1) }
   const studied = scoped.filter(c => states[c.id]);
   const recalls = studied.map(c => ctx.recallOf ? ctx.recallOf(c) : retrievability((now - states[c.id].last) / DAY, states[c.id].s)).filter(r => r != null);
   const recallNow = recalls.length ? Math.round(100 * recalls.reduce((s, r) => s + r, 0) / recalls.length) : null;
@@ -97,7 +106,7 @@ function render(ctx) {
       <div class="tiles">
         ${tile('Young cards', fmtPct(pct(young.filter(r => r.grade > 1).length, young.length)), `interval under ${MATURE}d · ${young.length} reviews`)}
         ${tile('Mature cards', fmtPct(pct(mature.filter(r => r.grade > 1).length, mature.length)), `interval ${MATURE}d+ · ${mature.length} reviews`)}
-        ${tile('Recall right now', fmtPct(recallNow), `${ctx.rwkv ? 'RWKV' : 'FSRS'} average over ${studied.length} studied cards`)}
+        ${tile('Recall right now', fmtPct(recallNow), `${ctx.rwkv ? 'RWKV' : 'FSRS'} average over ${recalls.length} studied cards`)}
       </div>
     </section>
 
@@ -153,15 +162,15 @@ function columns(data, W, { H = 120, xLabels = [], showMax = true } = {}) {
 function heatmap(range, from, now, W) {
   const counts = new Map();
   for (const r of range) counts.set(startOfDay(r.ts), (counts.get(startOfDay(r.ts)) || 0) + 1);
-  const end = startOfDay(now), start0 = startOfDay(from), first = start0 - ((new Date(start0).getDay() + 6) % 7) * DAY;
-  const weeks = Math.ceil((end - first) / DAY / 7 + 1 / 7), shown = Math.min(weeks, 53);
-  const firstShown = first + (weeks - shown) * 7 * DAY;
+  const end = startOfDay(now), start0 = startOfDay(from), first = addDays(start0, -((new Date(start0).getDay() + 6) % 7));
+  const weeks = Math.floor(diffDays(first, end) / 7) + 1, shown = Math.min(weeks, 53);
+  const firstShown = addDays(first, (weeks - shown) * 7);
   const cell = Math.max(5, Math.min(24, Math.floor((W - 20) / shown) - 2)), gap = 2, top = 14;
   const vals = [...counts.values()].sort((a, b) => a - b), q = p => vals[Math.floor(p * (vals.length - 1))] || 1;
   const bins = [q(.25), q(.5), q(.75)], color = v => !v ? EMPTY : RAMP[v <= bins[0] ? 0 : v <= bins[1] ? 1 : v <= bins[2] ? 2 : 3];
   let svg = '', lastMonth = -1;
   for (let w = 0; w < shown; w++) for (let d = 0; d < 7; d++) {
-    const t = firstShown + (w * 7 + d) * DAY; if (t > end) continue;
+    const t = addDays(firstShown, w * 7 + d); if (t > end) continue;
     const v = counts.get(t) || 0, x = 20 + w * (cell + gap), yy = top + d * (cell + gap);
     if (d === 0 && new Date(t).getMonth() !== lastMonth && w < shown - 1) { lastMonth = new Date(t).getMonth(); svg += `<text x="${x}" y="10" class="tick">${new Date(t).toLocaleDateString(undefined, { month: 'short' })}</text>` }
     svg += `<rect x="${x}" y="${yy}" width="${cell}" height="${cell}" rx="2" fill="${t < start0 ? 'transparent' : color(v)}" ${t < start0 ? '' : `class="cell" tabindex="0" data-tip="${tip(`${v} review${v === 1 ? '' : 's'} · ${new Date(t).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })}`)}"`}/>`;
@@ -174,9 +183,13 @@ function heatmap(range, from, now, W) {
 }
 
 function reviewsChart(range, from, now, spanDays, W) {
-  const weekly = spanDays > 120, step = weekly ? 7 * DAY : DAY, start = startOfDay(from), n = Math.ceil((startOfDay(now) - start) / step) + 1;
-  const buckets = Array.from({ length: n }, (_, i) => ({ t: start + i * step, all: 0, fresh: 0 }));
-  for (const r of range) { const b = buckets[Math.min(n - 1, Math.floor((r.ts - start) / step))]; b.all++; if (r.first) b.fresh++ }
+  const weekly = spanDays > 120, start = startOfDay(from), totalDays = Math.max(1, diffDays(start, now) + 1);
+  const n = weekly ? Math.ceil(totalDays / 7) : totalDays;
+  const buckets = Array.from({ length: n }, (_, i) => ({ t: addDays(start, weekly ? i * 7 : i), all: 0, fresh: 0 }));
+  for (const r of range) {
+    const idx = Math.max(0, Math.min(n - 1, Math.floor(diffDays(start, r.ts) / (weekly ? 7 : 1))));
+    const b = buckets[idx]; b.all++; if (r.first) b.fresh++;
+  }
   if (!range.length) return empty('No reviews in this range.');
   const data = buckets.map(b => ({ value: b.all, tip: `${b.all} reviews (${b.fresh} new) · ${weekly ? 'week of ' : ''}${dateLabel(b.t)}` }));
   return columns(data, W, { xLabels: [[0, dateLabel(buckets[0].t)], [n - 1, weekly ? dateLabel(buckets[n - 1].t) : 'Today']] })
@@ -185,7 +198,7 @@ function reviewsChart(range, from, now, spanDays, W) {
 
 function retentionChart(graded, W, target = 0.9) {
   const weeks = new Map();
-  for (const r of graded) { const k = startOfDay(r.ts) - ((new Date(r.ts).getDay() + 6) % 7) * DAY; const w = weeks.get(k) || { n: 0, ok: 0 }; w.n++; if (r.grade > 1) w.ok++; weeks.set(k, w) }
+  for (const r of graded) { const k = addDays(r.ts, -((new Date(r.ts).getDay() + 6) % 7)); const w = weeks.get(k) || { n: 0, ok: 0 }; w.n++; if (r.grade > 1) w.ok++; weeks.set(k, w) }
   const pts = [...weeks.entries()].sort((a, b) => a[0] - b[0]).filter(([, w]) => w.n >= 5);
   if (pts.length < 2) return empty('Needs at least two weeks with five or more scheduled reviews.');
   const H = 120, left = 28, lo = Math.min(50, ...pts.map(([, w]) => Math.floor(100 * w.ok / w.n / 10) * 10)), plotW = W - left - 8;
@@ -210,14 +223,14 @@ function retentionChart(graded, W, target = 0.9) {
 function forecast(scoped, states, now, W) {
   const today = startOfDay(now), n = 30, buckets = Array(n).fill(0);
   let overdue = 0;
-  for (const c of scoped) { const s = states[c.id]; if (!s) continue; const i = Math.floor((startOfDay(s.due) - today) / DAY); if (i <= 0) overdue++; else if (i < n) buckets[i]++ }
+  for (const c of scoped) { const s = states[c.id]; if (!s) continue; const i = diffDays(today, s.due); if (i <= 0) overdue++; else if (i < n) buckets[i]++ }
   buckets[0] = overdue;
-  const data = buckets.map((v, i) => ({ value: v, tip: `${v} card${v === 1 ? '' : 's'} · ${i === 0 ? 'ready now' : i === 1 ? 'tomorrow' : dateLabel(today + i * DAY)}` }));
+  const data = buckets.map((v, i) => ({ value: v, tip: `${v} card${v === 1 ? '' : 's'} · ${i === 0 ? 'ready now' : i === 1 ? 'tomorrow' : dateLabel(addDays(today, i))}` }));
   const total = buckets.reduce((a, b) => a + b, 0);
   if (!total) return empty('Nothing scheduled yet. Study some cards first.');
   return `<div class="sub" style="margin-top:-2px">${overdue} ready now · ${buckets.slice(1, 8).reduce((a, b) => a + b, 0)} more this week</div>`
-    + columns(data, W, { xLabels: [[0, 'Now'], [n - 1, dateLabel(today + (n - 1) * DAY)]] })
-    + table(['Day', 'Due'], buckets.map((v, i) => [i ? dateLabel(today + i * DAY) : 'Now', v]).filter(r => r[1]));
+    + columns(data, W, { xLabels: [[0, 'Now'], [n - 1, dateLabel(addDays(today, n - 1))]] })
+    + table(['Day', 'Due'], buckets.map((v, i) => [i ? dateLabel(addDays(today, i)) : 'Now', v]).filter(r => r[1]));
 }
 
 function maturity(groups, W) {
@@ -253,9 +266,9 @@ function buttons(range, W) {
 
 function stability(studied, states, W) {
   if (!studied.length) return empty('No studied cards yet.');
-  const edges = [[0, 1, '<1d'], [1, 3, '1–3d'], [3, 7, '3–7d'], [7, 14, '1–2w'], [14, 30, '2–4w'], [30, 90, '1–3mo'], [90, 180, '3–6mo'], [180, 365, '6–12mo'], [365, 1e9, '1y+']];
+  const edges = [[0, 1, '<1d'], [1, 3, '1–3d'], [3, 7, '3–7d'], [7, 14, '1–2w'], [14, 30, '2–4w'], [30, 90, '1–3mo'], [90, 180, '3–6mo'], [180, 365, '6–12mo'], [365, Infinity, '1y+']];
   const counts = edges.map(() => 0);
-  for (const c of studied) { const s = states[c.id].s; counts[edges.findIndex(([a, b]) => s >= a && s < b)]++ }
+  for (const c of studied) { const s = states[c.id].s; const idx = edges.findIndex(([a, b]) => s >= a && s < b); if (idx >= 0) counts[idx]++ }
   const med = studied.map(c => states[c.id].s).sort((a, b) => a - b)[Math.floor(studied.length / 2)];
   return `<div class="sub" style="margin-top:-2px">Median ${med < 1 ? '<1' : Math.round(med)} days</div>`
     + columns(edges.map(([, , l], i) => ({ value: counts[i], tip: `${counts[i]} cards · ${l}` })), W, { xLabels: [[0, edges[0][2]], [4, edges[4][2]], [edges.length - 1, edges.at(-1)[2]]] })

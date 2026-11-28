@@ -9,10 +9,17 @@ import { settingsOf, selectCards } from './rwkv-scheduler.js';
 const KEY = 'bloom-v2', ROUND = 10, NEW_PER_DAY = 15, GILD_CHANCE = 1 / 12;
 const app = document.getElementById('app'), sheet = document.getElementById('sheet');
 
-let st;
+let st, quotaWarned = false;
 try { st = JSON.parse(localStorage.getItem(KEY)) } catch {}
-st = { cards: {}, reviews: {}, outbox: [], pending: [], ops: [], links: [], since: 0, xp: 0, streak: 0, lastDay: null, newDay: null, newCount: 0, pot: R$.POT_START, freezes: 0, wager: null, goalDay: null, goalCount: 0, goalPaid: false, ...st };
-const save = () => { try { localStorage.setItem(KEY, JSON.stringify(st)) } catch {} };
+st = { cards: {}, reviews: {}, outbox: [], pending: [], ops: [], links: [], since: 0, xp: 0, streak: 0, lastDay: null, newDay: null, newCount: 0, pot: R$.POT_START, freezes: 0, wager: null, goalDay: null, goalCount: 0, goalPaid: false, statsAt: 0, statsDirty: false, ...st };
+const save = () => {
+  try { localStorage.setItem(KEY, JSON.stringify(st)) }
+  catch {
+    // Drop re-fetchable RWKV history cache first so cards, outbox and ops are never lost.
+    try { localStorage.setItem(KEY, JSON.stringify({ ...st, rwkvHistory: undefined, rwkvCursor: 0 })) }
+    catch { if (!quotaWarned) { quotaWarned = true; toast('Device storage full — sync soon to keep changes') } }
+  }
+};
 
 /* ---------- RWKV-Instant (browser-only inference) ---------- */
 let rwkvConfig;
@@ -89,8 +96,10 @@ async function api(path, opts = {}) {
   if (!res.ok) throw Object.assign(new Error((await res.json().catch(() => ({}))).error || res.status), { status: res.status });
   return res.json();
 }
-const STATS = ['xp', 'streak', 'lastDay', 'newDay', 'newCount', 'pot', 'freezes', 'wager', 'goalDay', 'goalCount', 'goalPaid'];
+const STATS = ['xp', 'streak', 'lastDay', 'newDay', 'newCount', 'pot', 'freezes', 'wager', 'goalDay', 'goalCount', 'goalPaid', 'statsAt'];
 const statsOf = () => Object.fromEntries(STATS.map(k => [k, st[k]]));
+function touchStats() { st.statsAt = Math.max(Date.now(), (st.statsAt || 0) + 1); st.statsDirty = true }
+function applyStats(remote) { if (!remote || typeof remote !== 'object') return; for (const k of STATS) if (k in remote) st[k] = remote[k] }
 // Writes are optimistic: they land in local state at once and queue here.
 // sync() drains the queues in order (new cards before reviews of them) and
 // retries with capped exponential backoff and full jitter until it succeeds.
@@ -109,13 +118,14 @@ function sync() {
 }
 async function syncOnce() {
   try {
-    if (st.pending.length) {
-      const out = st.pending.slice(), r = await api('/cards', { method: 'POST', body: { cards: out } });
+    while (st.pending.length) {
+      const out = st.pending.slice(0, 100), sentIds = new Set(out.map(c => c.id));
+      const r = await api('/cards', { method: 'POST', body: { cards: out } });
       for (const s of r.skipped) if (s.reason !== 'already added') {
         delete st.cards[s.id]; st.outbox = st.outbox.filter(o => o.id !== s.id); delete st.reviews[s.id];
         toast(s.reason === 'duplicate question in this topic' ? 'You already had that card' : 'A card couldn’t be saved: ' + s.reason);
       }
-      st.pending = st.pending.slice(out.length); save();
+      st.pending = st.pending.filter(p => !sentIds.has(p.id)); save();
     }
     // Edits, deletes and topic renames, in the order they were made.
     while (st.ops.length) {
@@ -126,12 +136,37 @@ async function syncOnce() {
         else if (o.kind === 'bulk') await api('/cards/bulk', { method: 'POST', body: { ids: o.ids, ...o.body } });
         else if (o.kind === 'rename') await api('/topics/rename', { method: 'POST', body: { from: o.from, to: o.to } });
         else if (o.kind === 'link' || o.kind === 'unlink') await api('/links', { method: o.kind === 'link' ? 'POST' : 'DELETE', body: { topic: o.topic, requires: o.requires } });
-      } catch (e) { if (e.status !== 404) throw e }
-      st.ops.shift(); save();
+      } catch (e) {
+        if (e.status === 400 || e.status === 404 || e.status === 409) {
+          if (e.status !== 404) toast('Change couldn’t be synced: ' + e.message);
+        } else throw e;
+      }
+      const idx = st.ops.indexOf(o); if (idx >= 0) st.ops.splice(idx, 1); save();
     }
-    while (st.outbox.length) { const out = st.outbox.slice(0, 100); await api('/reviews', { method: 'POST', body: out }); st.outbox = st.outbox.slice(out.length) }
+    while (st.outbox.length) {
+      const out = st.outbox.slice(0, 100), sent = new Set(out);
+      try { await api('/reviews', { method: 'POST', body: out }) }
+      catch (e) {
+        if (e.status === 400) toast('Dropped invalid queued review');
+        else throw e;
+      }
+      st.outbox = st.outbox.filter(o => !sent.has(o)); save();
+    }
+    if (st.statsDirty) {
+      const sentAt = st.statsAt, saved = await api('/stats', { method: 'PUT', body: statsOf() });
+      if (st.statsAt === sentAt) { applyStats(saved); st.statsDirty = false }
+      save();
+    }
     const r = await api('/sync?since=' + st.since);
+    const touchedIds = new Set();
+    let hasRename = false;
+    for (const o of st.ops) {
+      if (o.kind === 'rename') hasRename = true;
+      else if (o.id) touchedIds.add(o.id);
+      else if (o.ids) for (const id of o.ids) touchedIds.add(id);
+    }
     for (const c of r.cards) {
+      if (hasRename || touchedIds.has(c.id)) continue;
       if (c.deleted) { delete st.cards[c.id]; delete st.reviews[c.id]; continue }
       st.cards[c.id] = { id: c.id, topic: c.topic, q: c.q, a: c.a, explanation: c.explanation || '', created: c.created, flagged: c.flagged ? 1 : 0 };
       // Local state wins while a review of this card is still waiting to upload.
@@ -140,11 +175,19 @@ async function syncOnce() {
         else delete st.reviews[c.id]; // progress reset elsewhere
       }
     }
-    // Ops are drained above, so the server's links are current.
-    st.links = r.links || [];
-    if ((r.stats.xp || 0) > st.xp) Object.assign(st, r.stats);
-    st.since = r.cards.length ? Math.max(...r.cards.map(c => c.updated)) : st.since;
-    await api('/stats', { method: 'PUT', body: statsOf() });
+    // Ops are drained above, so the server's links are current unless new link ops arrived during fetch.
+    if (!st.ops.some(o => o.kind === 'link' || o.kind === 'unlink' || o.kind === 'rename')) st.links = r.links || [];
+    if (!st.statsDirty) {
+      const remAt = r.stats?.statsAt || 0, locAt = st.statsAt || 0;
+      if (remAt > locAt || (!remAt && !locAt && (r.stats?.xp || 0) > st.xp)) applyStats(r.stats);
+      else if (locAt > remAt || (!remAt && st.xp > (r.stats?.xp || 0))) await api('/stats', { method: 'PUT', body: statsOf() });
+    }
+    if (r.cards.length) {
+      let maxU = st.since;
+      for (const c of r.cards) if (c.updated > maxU) maxU = c.updated;
+      const safeCap = (r.now || Date.now()) - 5;
+      st.since = maxU >= safeCap ? Math.max(st.since, safeCap) : maxU;
+    }
     save(); merge();
     if (rwkvConfig.enabled) {
       // Server insertion cursor catches late offline answers with old timestamps.
@@ -157,7 +200,7 @@ async function syncOnce() {
 }
 
 let deck = [];
-const day = (t = Date.now()) => new Date(t - new Date().getTimezoneOffset() * 6e4).toISOString().slice(0, 10);
+const day = (t = Date.now()) => { const d = new Date(t); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` };
 const esc = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const md = s => esc(s).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/\*(.+?)\*/g, '<i>$1</i>').replace(/\n/g, '<br>');
 const fmt = ms => { const m = ms / 6e4; return m < 60 ? Math.max(1, Math.round(m)) + 'm' : m < 1440 ? Math.round(m / 60) + 'h' : m < 43200 ? Math.round(m / 1440) + 'd' : m < 525600 ? Math.round(m / 43200) + 'mo' : (m / 525600).toFixed(1) + 'y' };
@@ -300,7 +343,7 @@ function home() {
   document.getElementById('save-streak')?.addEventListener('click', () => start('', false, !ready().total));
   document.getElementById('wager')?.addEventListener('click', () => {
     st.xp -= R$.WAGER.stake; st.wager = { stake: R$.WAGER.stake, payout: R$.WAGER.payout, startStreak: st.streak };
-    save(); sync(); toast(`Bet placed: ${R$.WAGER.days} more days wins ${R$.WAGER.payout} xp`); home();
+    touchStats(); save(); sync(); toast(`Bet placed: ${R$.WAGER.days} more days wins ${R$.WAGER.payout} xp`); home();
   });
   app.querySelectorAll('[data-tog]').forEach(b => b.onclick = () => {
     const t = b.dataset.tog; open.has(t) ? open.delete(t) : open.add(t);
@@ -398,7 +441,7 @@ function draw() {
 const mult = () => R$.momentum(round.combo);
 
 function grade(g) {
-  if (round.busy) return;
+  if (!round || round.busy) return;
   const c = round.card, wasNew = !st.reviews[c.id];
   const ts = Date.now(), shown = Math.min(ts, round.shownAt || ts), duration = Math.min(3600000, Math.max(0, ts - shown));
   st.reviews[c.id] = review(st.reviews[c.id] || {}, g, ts);
@@ -424,9 +467,9 @@ function grade(g) {
   if (!rwkvActive() && g === 1 && !round.again.has(c.id)) { round.again.add(c.id); round.queue.push(c); round.size++ }
   else if (g > 1) round.right++;
   round.done++;
-  save(); sync();
+  touchStats(); save(); sync();
   round.busy = true;
-  app.querySelector('.card').classList.add('leave');
+  app.querySelector('.card')?.classList.add('leave');
   app.querySelector('.dock')?.classList.add('leave');
   const current = round;
   const advance = async () => {
@@ -442,10 +485,12 @@ function grade(g) {
   later(advance, 170);
 }
 
-let autoplay;
+let autoplay, summaryId = 0;
 function summary() {
+  const R = round, sid = ++summaryId;
+  round = null;
   nav({ v: 'summary' }, true); view = 'summary';
-  const R = round, acc = R.done ? Math.round(100 * R.right / R.done) : 0, goal = st.goalDay === day() ? st.goalCount : 0;
+  const acc = R.done ? Math.round(100 * R.right / R.done) : 0, goal = st.goalDay === day() ? st.goalCount : 0;
   app.innerHTML = `<div class="summary">
     <div class="label" style="margin:0">Round complete</div>
     <h2 class="serif">${acc >= 90 ? 'Superb' : acc >= 70 ? 'Well played' : 'Good work'}</h2>
@@ -466,24 +511,30 @@ function summary() {
     const sym = () => R$.SYMBOLS[Math.random() * R$.SYMBOLS.length | 0];
     reels.forEach((el, i) => {
       el.classList.add('spin');
-      const tick = setInterval(() => el.querySelectorAll('i').forEach(x => x.textContent = sym()), i === 2 ? 90 : 70);
+      const tick = setInterval(() => {
+        if (view !== 'summary' || sid !== summaryId) { clearInterval(tick); return }
+        el.querySelectorAll('i').forEach(x => x.textContent = sym());
+      }, i === 2 ? 90 : 70);
       setTimeout(() => {
         clearInterval(tick); el.classList.remove('spin');
-        const [a, b, c] = el.querySelectorAll('i');
-        b.textContent = res.reels[i]; a.textContent = res.nearMiss && i === 2 ? '★' : sym(); c.textContent = sym();
-        if (res.nearMiss && i === 2) a.classList.add('tease');
+        if (view === 'summary' && sid === summaryId) {
+          const [a, b, c] = el.querySelectorAll('i');
+          b.textContent = res.reels[i]; a.textContent = res.nearMiss && i === 2 ? '★' : sym(); c.textContent = sym();
+          if (res.nearMiss && i === 2) a.classList.add('tease');
+        }
         if (i === 2) payout();
       }, stops[i]);
     });
     function payout() {
       st.xp += res.xp;
       if (res.jackpot) { st.pot = R$.POT_START; celebrate('JACKPOT', `+${res.xp.toLocaleString()} xp`) }
-      save(); sync();
-      app.querySelector('.slot').classList.add(res.jackpot ? 'win-big' : res.xp >= 100 ? 'win' : 'done');
+      touchStats(); save(); sync();
+      if (view !== 'summary' || sid !== summaryId) return;
+      app.querySelector('.slot')?.classList.add(res.jackpot ? 'win-big' : res.xp >= 100 ? 'win' : 'done');
       cap.textContent = `${res.label} · +${res.xp} xp`;
       pull.hidden = true;
       const L = levelOf(st.xp);
-      if (L > R.startLevel) later(() => { const el = document.getElementById('lvl'); if (el) el.innerHTML = `<p class="levelup">Level ${L} reached</p>` }, 800);
+      if (L > R.startLevel) later(() => { const el = document.getElementById('lvl'); if (el && view === 'summary' && sid === summaryId) el.innerHTML = `<p class="levelup">Level ${L} reached</p>` }, 800);
       if (buildQueue(R.topic, R.chosen).length) { more.hidden = false; countdown() }
     }
   };
@@ -491,14 +542,14 @@ function summary() {
   function countdown() {
     let n = 5;
     const tick = () => {
-      if (view === 'summary' && round === R && !more.hidden) {
+      if (view === 'summary' && sid === summaryId && !more.hidden) {
         if (n === 0) return start(R.topic, true, R.chosen);
         more.textContent = `Next round in ${n--}…`; autoplay = setTimeout(tick, 1000);
       }
     };
     tick();
     const stop = () => { clearTimeout(autoplay); more.textContent = 'Another round' };
-    app.querySelector('.summary').addEventListener('click', stop, { once: true });
+    app.querySelector('.summary')?.addEventListener('click', stop, { once: true });
   }
   more.onclick = () => { clearTimeout(autoplay); start(R.topic, true, R.chosen) };
   document.getElementById('done').onclick = () => { clearTimeout(autoplay); goBack() };
@@ -676,11 +727,18 @@ function renameTopic(from) {
     e.preventDefault();
     const to = normTopic(f.to.value);
     if (to && to !== from) {
+      const move = t => inTopic({ topic: t }, from) ? to + t.slice(from.length) : t;
+      const nextLinks = [];
+      for (const l of st.links) {
+        const topic = move(l.topic), requires = move(l.requires);
+        const c = checkLink(nextLinks, topic, requires);
+        if (c.error) return toast('Can’t rename: ' + c.error);
+        if (c.warning !== 'already linked') nextLinks.push({ topic, requires });
+      }
       for (const c of deck) if (inTopic(c, from)) c.topic = to + c.topic.slice(from.length);
       st.pending.forEach(c => { if (inTopic(c, from)) c.topic = to + c.topic.slice(from.length) });
       st.ops.push({ kind: 'rename', from, to });
-      const move = t => inTopic({ topic: t }, from) ? to + t.slice(from.length) : t;
-      st.links = st.links.map(l => ({ topic: move(l.topic), requires: move(l.requires) }));
+      st.links = nextLinks;
       if (lib.topic && inTopic({ topic: lib.topic }, from)) lib.topic = to + lib.topic.slice(from.length);
       save(); sync(); toast(`Renamed to ${to}`);
     }
@@ -832,7 +890,7 @@ function openEditor(card) {
     </form>`;
     const f = sheet.querySelector('form');
     // Keep what's typed when switching topic chips.
-    sheet.querySelectorAll('[data-t]').forEach(b => b.onclick = () => { const q = f.q.value, a = f.a.value; topic = b.dataset.t; paint(); f2().q.value = q; f2().a.value = a });
+    sheet.querySelectorAll('[data-t]').forEach(b => b.onclick = () => { const q = f.q.value, a = f.a.value, x = f.x.value; topic = b.dataset.t; paint(); const form = f2(); form.q.value = q; form.a.value = a; form.x.value = x });
     // The sheet is already open, so the import sheet replaces it in the same history entry.
     sheet.querySelector('[data-paste]')?.addEventListener('click', openImport);
     sheet.querySelector('[data-flag]')?.addEventListener('click', e => { editCard(card, { flagged: card.flagged ? 0 : 1 }); e.currentTarget.textContent = card.flagged ? 'Unflag' : '⚑ Flag for rewrite'; toast(card.flagged ? 'Flagged' : 'Unflagged') });
@@ -845,11 +903,13 @@ function openEditor(card) {
     f.onsubmit = async e => {
       e.preventDefault();
       topic = normTopic(f.topic.value.trim() || topic || 'Inbox');
+      const q = f.q.value.trim(), a = f.a.value.trim(), explanation = f.x.value.trim();
+      if (!q || !a) return toast('Enter a question and answer');
       if (card) {
-        editCard(card, { topic, q: f.q.value.trim(), a: f.a.value.trim(), explanation: f.x.value.trim() });
+        editCard(card, { topic, q, a, explanation });
         toast('Saved'); return goBack();
       }
-      queueCard({ topic, q: f.q.value.trim(), a: f.a.value.trim(), explanation: f.x.value.trim(), source: 'app' });
+      queueCard({ topic, q, a, explanation, source: 'app' });
       save(); merge(); localStorage.setItem('bloom-topic', topic);
       refresh(); toast(`Added to ${topic}`); paint(); sync();
     };
@@ -870,16 +930,16 @@ function gate() {
       <form id="k" style="width:100%;display:grid;gap:10px"><input name="k" type="password" autocomplete="current-password" placeholder="Key" required minlength="12"><button class="btn">${claimed ? 'Unlock' : 'Set key'}</button></form></div>`;
     document.getElementById('k').onsubmit = async e => {
       e.preventDefault(); const k = e.target.k.value;
-      if (!claimed) { const r = await fetch('/api/claim', { method: 'POST', body: JSON.stringify({ key: k }) }); if (!r.ok) return toast((await r.json()).error) }
+      if (!claimed) { const r = await fetch('/api/claim', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ key: k }) }); if (!r.ok) return toast((await r.json()).error) }
       apiKey = k; localStorage.setItem('bloom-key', k);
       if (await sync()) home(); else toast('That key didn’t work');
     };
   });
 }
 document.addEventListener('keydown', e => {
-  if (!round?.card || !sheet.hidden || e.target.matches('input,textarea')) return;
+  if (view !== 'study' || !round?.card || round.busy || !sheet.hidden || e.ctrlKey || e.metaKey || e.altKey || e.target.matches('input,textarea,select')) return;
   if (!round.flipped && (e.key === ' ' || e.key === 'Enter')) { e.preventDefault(); round.flipped = true; draw() }
-  else if (round.flipped && '1234'.includes(e.key)) grade(+e.key);
+  else if (round.flipped && e.key.length === 1 && '1234'.includes(e.key)) grade(+e.key);
 });
 // Older caches lack creation dates; refetch everything once to fill them in.
 if (Object.values(st.cards).some(c => c.created == null)) st.since = 0;
