@@ -58,6 +58,7 @@ export function extendStreak(st, today, daysBetween) {
   const ev = [];
   if (st.lastDay === today) return ev;
   const gap = st.lastDay ? daysBetween(st.lastDay, today) : Infinity; // 1 = consecutive
+  if (gap <= 0) return ev;
   if (gap === 1) st.streak++;
   else if (gap - 1 <= (st.freezes || 0)) { st.freezes -= gap - 1; st.streak++; ev.push({ type: 'freeze', used: gap - 1 }) }
   else {

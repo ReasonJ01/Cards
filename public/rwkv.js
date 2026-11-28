@@ -2,8 +2,8 @@
 // Copyright Ankitects Pty Ltd and contributors; modifications Bloom contributors.
 // SPDX-License-Identifier: AGPL-3.0-or-later. See RWKV-NOTICE.md.
 const sigmoid = x => 1 / (1 + Math.exp(-x));
-const map = (x, fn) => Float32Array.from(x, fn);
-const add = (a, b) => map(a, (v, i) => v + b[i]);
+const map = (x, fn) => { const out = new Float32Array(x.length); for (let i = 0; i < x.length; i++) out[i] = fn(x[i], i); return out };
+const add = (a, b) => { const out = new Float32Array(a.length); for (let i = 0; i < a.length; i++) out[i] = a[i] + b[i]; return out };
 
 export class RWKV {
   constructor(bytes, spec) {

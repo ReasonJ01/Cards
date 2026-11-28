@@ -9,10 +9,17 @@ import { settingsOf, selectCards } from './rwkv-scheduler.js';
 const KEY = 'bloom-v2', ROUND = 10, NEW_PER_DAY = 15, GILD_CHANCE = 1 / 12;
 const app = document.getElementById('app'), sheet = document.getElementById('sheet');
 
-let st;
+let st, quotaWarned = false;
 try { st = JSON.parse(localStorage.getItem(KEY)) } catch {}
-st = { cards: {}, reviews: {}, outbox: [], pending: [], ops: [], links: [], since: 0, xp: 0, streak: 0, lastDay: null, newDay: null, newCount: 0, pot: R$.POT_START, freezes: 0, wager: null, goalDay: null, goalCount: 0, goalPaid: false, ...st };
-const save = () => { try { localStorage.setItem(KEY, JSON.stringify(st)) } catch {} };
+st = { cards: {}, reviews: {}, outbox: [], pending: [], ops: [], links: [], since: 0, xp: 0, streak: 0, lastDay: null, newDay: null, newCount: 0, pot: R$.POT_START, freezes: 0, wager: null, goalDay: null, goalCount: 0, goalPaid: false, statsAt: 0, statsDirty: false, ...st };
+const save = () => {
+  try { localStorage.setItem(KEY, JSON.stringify(st)) }
+  catch {
+    // Drop re-fetchable RWKV history cache first so cards, outbox and ops are never lost.
+    try { localStorage.setItem(KEY, JSON.stringify({ ...st, rwkvHistory: undefined, rwkvCursor: 0 })) }
+    catch { if (!quotaWarned) { quotaWarned = true; toast('Device storage full — sync soon to keep changes') } }
+  }
+};
 
 /* ---------- RWKV-Instant (browser-only inference) ---------- */
 let rwkvConfig;
@@ -30,7 +37,7 @@ function rwkvHistory() {
   for (const r of st.outbox) merged.set(JSON.stringify([r.id, r.ts, r.grade]), [r.id, r.ts, r.grade, r.duration ?? null, r.shown ?? null]);
   return [...merged.values()].sort((a, b) => a[1] - b[1]);
 }
-const dailyRemaining = () => Math.max(0, rwkvConfig.max - rwkvHistory().filter(r => day(r[1]) === day()).length);
+const dailyRemaining = (history = rwkvHistory()) => Math.max(0, rwkvConfig.max - history.filter(r => day(r[1]) === day()).length);
 function failRWKV(message) {
   rwkvScores = null; rwkvMessage = message + ' · using FSRS';
   rwkvWorker?.terminate(); rwkvWorker = null;
@@ -68,7 +75,7 @@ function openScheduler() {
     <label>Minimum reviews per day<input name="min" type="number" min="0" max="10000" value="${rwkvConfig.min}" required></label>
     <label>Seconds before repeating a card<input name="cooldown" type="number" min="10" max="3600" value="${rwkvConfig.cooldown}" required></label>
     <small>RWKV chooses lowest estimated recall first, not scheduled dates. Every answer counts towards the daily maximum, including repeats and new cards. A round still ends after 10 answers. Settings apply to this device. Your existing progress is preserved; if RWKV cannot load, FSRS remains available.</small>
-    <small>Inference runs on your device. <a style="color:var(--brass-hi)" href="https://github.com/ReasonJ01/Cards/tree/feat/rwkv-instant-browser">Source code and model notices (AGPL)</a></small>
+    <small>Inference runs on your device. <a style="color:var(--brass-hi)" href="https://github.com/ReasonJ01/Cards/tree/main">Source code and model notices (AGPL)</a></small>
     <button class="btn">Save</button><button type="button" class="btn ghost" data-close>Cancel</button></form>`;
   openSheet();
   sheet.querySelector('form').onsubmit = e => {
@@ -89,8 +96,10 @@ async function api(path, opts = {}) {
   if (!res.ok) throw Object.assign(new Error((await res.json().catch(() => ({}))).error || res.status), { status: res.status });
   return res.json();
 }
-const STATS = ['xp', 'streak', 'lastDay', 'newDay', 'newCount', 'pot', 'freezes', 'wager', 'goalDay', 'goalCount', 'goalPaid'];
+const STATS = ['xp', 'streak', 'lastDay', 'newDay', 'newCount', 'pot', 'freezes', 'wager', 'goalDay', 'goalCount', 'goalPaid', 'statsAt'];
 const statsOf = () => Object.fromEntries(STATS.map(k => [k, st[k]]));
+function touchStats() { st.statsAt = Math.max(Date.now(), (st.statsAt || 0) + 1); st.statsDirty = true }
+function applyStats(remote) { if (!remote || typeof remote !== 'object') return; for (const k of STATS) if (k in remote) st[k] = remote[k] }
 // Writes are optimistic: they land in local state at once and queue here.
 // sync() drains the queues in order (new cards before reviews of them) and
 // retries with capped exponential backoff and full jitter until it succeeds.
@@ -109,13 +118,14 @@ function sync() {
 }
 async function syncOnce() {
   try {
-    if (st.pending.length) {
-      const out = st.pending.slice(), r = await api('/cards', { method: 'POST', body: { cards: out } });
+    while (st.pending.length) {
+      const out = st.pending.slice(0, 100), sentIds = new Set(out.map(c => c.id));
+      const r = await api('/cards', { method: 'POST', body: { cards: out } });
       for (const s of r.skipped) if (s.reason !== 'already added') {
         delete st.cards[s.id]; st.outbox = st.outbox.filter(o => o.id !== s.id); delete st.reviews[s.id];
         toast(s.reason === 'duplicate question in this topic' ? 'You already had that card' : 'A card couldn’t be saved: ' + s.reason);
       }
-      st.pending = st.pending.slice(out.length); save();
+      st.pending = st.pending.filter(p => !sentIds.has(p.id)); save();
     }
     // Edits, deletes and topic renames, in the order they were made.
     while (st.ops.length) {
@@ -126,12 +136,37 @@ async function syncOnce() {
         else if (o.kind === 'bulk') await api('/cards/bulk', { method: 'POST', body: { ids: o.ids, ...o.body } });
         else if (o.kind === 'rename') await api('/topics/rename', { method: 'POST', body: { from: o.from, to: o.to } });
         else if (o.kind === 'link' || o.kind === 'unlink') await api('/links', { method: o.kind === 'link' ? 'POST' : 'DELETE', body: { topic: o.topic, requires: o.requires } });
-      } catch (e) { if (e.status !== 404) throw e }
-      st.ops.shift(); save();
+      } catch (e) {
+        if (e.status === 400 || e.status === 404 || e.status === 409) {
+          if (e.status !== 404) toast('Change couldn’t be synced: ' + e.message);
+        } else throw e;
+      }
+      const idx = st.ops.indexOf(o); if (idx >= 0) st.ops.splice(idx, 1); save();
     }
-    while (st.outbox.length) { const out = st.outbox.slice(0, 100); await api('/reviews', { method: 'POST', body: out }); st.outbox = st.outbox.slice(out.length) }
+    while (st.outbox.length) {
+      const out = st.outbox.slice(0, 100), sent = new Set(out);
+      try { await api('/reviews', { method: 'POST', body: out }) }
+      catch (e) {
+        if (e.status === 400) toast('Dropped invalid queued review');
+        else throw e;
+      }
+      st.outbox = st.outbox.filter(o => !sent.has(o)); save();
+    }
+    if (st.statsDirty) {
+      const sentAt = st.statsAt, saved = await api('/stats', { method: 'PUT', body: statsOf() });
+      if (st.statsAt === sentAt) { applyStats(saved); st.statsDirty = false }
+      save();
+    }
     const r = await api('/sync?since=' + st.since);
+    const touchedIds = new Set();
+    let hasRename = false;
+    for (const o of st.ops) {
+      if (o.kind === 'rename') hasRename = true;
+      else if (o.id) touchedIds.add(o.id);
+      else if (o.ids) for (const id of o.ids) touchedIds.add(id);
+    }
     for (const c of r.cards) {
+      if (hasRename || touchedIds.has(c.id)) continue;
       if (c.deleted) { delete st.cards[c.id]; delete st.reviews[c.id]; continue }
       st.cards[c.id] = { id: c.id, topic: c.topic, q: c.q, a: c.a, explanation: c.explanation || '', created: c.created, flagged: c.flagged ? 1 : 0 };
       // Local state wins while a review of this card is still waiting to upload.
@@ -140,24 +175,32 @@ async function syncOnce() {
         else delete st.reviews[c.id]; // progress reset elsewhere
       }
     }
-    // Ops are drained above, so the server's links are current.
-    st.links = r.links || [];
-    if ((r.stats.xp || 0) > st.xp) Object.assign(st, r.stats);
-    st.since = r.cards.length ? Math.max(...r.cards.map(c => c.updated)) : st.since;
-    await api('/stats', { method: 'PUT', body: statsOf() });
+    // Ops are drained above, so the server's links are current unless new link ops arrived during fetch.
+    if (!st.ops.some(o => o.kind === 'link' || o.kind === 'unlink' || o.kind === 'rename')) st.links = r.links || [];
+    if (!st.statsDirty) {
+      const remAt = r.stats?.statsAt || 0, locAt = st.statsAt || 0;
+      if (remAt > locAt || (!remAt && !locAt && (r.stats?.xp || 0) > st.xp)) applyStats(r.stats);
+      else if (locAt > remAt || (!remAt && st.xp > (r.stats?.xp || 0))) await api('/stats', { method: 'PUT', body: statsOf() });
+    }
+    if (r.cards.length) {
+      let maxU = st.since;
+      for (const c of r.cards) if (c.updated > maxU) maxU = c.updated;
+      const safeCap = (r.now || Date.now()) - 5;
+      st.since = maxU >= safeCap ? Math.max(st.since, safeCap) : maxU;
+    }
     save(); merge();
     if (rwkvConfig.enabled) {
       // Server insertion cursor catches late offline answers with old timestamps.
       const history = await api('/history?after=' + (st.rwkvCursor || 0));
       mergeHistory(history.rows); st.rwkvCursor = history.cursor; save();
-      scoreRWKV();
+      if (!round) scoreRWKV();
     }
     return true;
   } catch { save(); return false }
 }
 
 let deck = [];
-const day = (t = Date.now()) => new Date(t - new Date().getTimezoneOffset() * 6e4).toISOString().slice(0, 10);
+const day = (t = Date.now()) => { const d = new Date(t); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` };
 const esc = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const md = s => esc(s).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/\*(.+?)\*/g, '<i>$1</i>').replace(/\n/g, '<br>');
 const fmt = ms => { const m = ms / 6e4; return m < 60 ? Math.max(1, Math.round(m)) + 'm' : m < 1440 ? Math.round(m / 60) + 'h' : m < 43200 ? Math.round(m / 1440) + 'd' : m < 525600 ? Math.round(m / 43200) + 'mo' : (m / 525600).toFixed(1) + 'y' };
@@ -169,11 +212,11 @@ const levelOf = xp => Math.floor((1 + Math.sqrt(1 + xp / 12.5)) / 2);
 const levelStart = L => 50 * L * (L - 1);
 
 function newLeft() { if (st.newDay !== day()) { st.newDay = day(); st.newCount = 0 } return Math.max(0, NEW_PER_DAY - st.newCount) }
-function ready(topic) {
+function ready(topic, history) {
   const now = Date.now(), cs = deck.filter(c => inTopic(c, topic));
   if (rwkvActive()) {
-    const history = rwkvHistory(), remaining = dailyRemaining();
-    const due = selectCards(cs.filter(c => st.reviews[c.id]), rwkvScores, history, rwkvConfig, now);
+    const h = history || rwkvHistory(), remaining = dailyRemaining(h);
+    const due = selectCards(cs.filter(c => st.reviews[c.id]), rwkvScores, h, rwkvConfig, now);
     const fresh = cs.filter(c => !st.reviews[c.id]).slice(0, Math.min(newLeft(), Math.max(0, remaining - due.length)));
     return { due, fresh, total: due.length + fresh.length };
   }
@@ -240,11 +283,11 @@ let view = 'home';
 let open;
 try { open = new Set(JSON.parse(localStorage.getItem('bloom-open')) || []) } catch { open = new Set() }
 function topicTree() {
-  const paths = new Set();
+  const paths = new Set(), hist = rwkvActive() ? rwkvHistory() : null;
   for (const t of topics()) t.split(' › ').forEach((_, i, a) => paths.add(a.slice(0, i + 1).join(' › ')));
   const all = [...paths].sort((a, b) => a.localeCompare(b));
   return all.filter(p => { const a = p.split(' › '); return a.every((_, i) => i === a.length - 1 || open.has(a.slice(0, i + 1).join(' › '))) }).map(p => {
-    const depth = p.split(' › ').length - 1, kids = all.some(q => q.startsWith(p + ' › ')), r = ready(p);
+    const depth = p.split(' › ').length - 1, kids = all.some(q => q.startsWith(p + ' › ')), r = ready(p, hist);
     return `<div class="trow" style="--d:${depth}">
       ${kids ? `<button class="tog ${open.has(p) ? 'open' : ''}" data-tog="${esc(p)}" aria-label="${open.has(p) ? 'Collapse' : 'Expand'} ${esc(p)}" aria-expanded="${open.has(p)}">›</button>` : '<span class="tog"></span>'}
       <button class="topic" data-t="${esc(p)}"><span>${esc(p.split(' › ').at(-1))}</span><span class="${r.total ? 'hot' : ''}">${r.total ? r.total + ' ready' : deck.filter(c => inTopic(c, p)).length + ' cards'}</span></button>
@@ -300,7 +343,7 @@ function home() {
   document.getElementById('save-streak')?.addEventListener('click', () => start('', false, !ready().total));
   document.getElementById('wager')?.addEventListener('click', () => {
     st.xp -= R$.WAGER.stake; st.wager = { stake: R$.WAGER.stake, payout: R$.WAGER.payout, startStreak: st.streak };
-    save(); sync(); toast(`Bet placed: ${R$.WAGER.days} more days wins ${R$.WAGER.payout} xp`); home();
+    touchStats(); save(); sync(); toast(`Bet placed: ${R$.WAGER.days} more days wins ${R$.WAGER.payout} xp`); home();
   });
   app.querySelectorAll('[data-tog]').forEach(b => b.onclick = () => {
     const t = b.dataset.tog; open.has(t) ? open.delete(t) : open.add(t);
@@ -312,7 +355,7 @@ function home() {
 }
 
 /* ---------- Round ---------- */
-let round = null;
+let round = null, startToken = 0;
 // Review ahead: studied cards that aren't due yet, the ones FSRS thinks you're
 // closest to forgetting first. FSRS discounts early reviews on its own, so this
 // can't inflate intervals.
@@ -327,8 +370,21 @@ function ahead(topic) {
 // daily cap, then studied cards topped up weakest-first. The Everything round
 // keeps to the schedule and the new-card cap.
 function buildQueue(topic, chosen) {
+  if (rwkvActive()) {
+    const history = rwkvHistory(), rem = Math.min(ROUND, dailyRemaining(history));
+    if (!rem) return [];
+    const r = ready(topic, history), q = [...r.due, ...r.fresh].slice(0, rem);
+    if (chosen && q.length < rem) {
+      const seen = new Set(q.map(c => c.id)), cs = deck.filter(c => inTopic(c, topic));
+      if (topic) for (const c of cs) if (!st.reviews[c.id] && !seen.has(c.id) && q.length < rem) { q.push(c); seen.add(c.id) }
+      if (q.length < rem) {
+        const extra = selectCards(cs.filter(c => st.reviews[c.id] && !seen.has(c.id)), rwkvScores, history, { ...rwkvConfig, retention: 1.01 }, Date.now());
+        q.push(...extra.slice(0, rem - q.length));
+      }
+    }
+    return q;
+  }
   const r = ready(topic);
-  if (rwkvActive()) return [...r.due, ...r.fresh].slice(0, Math.min(ROUND, dailyRemaining()));
   const fresh = topic ? deck.filter(c => inTopic(c, topic) && !st.reviews[c.id]) : r.fresh;
   // Interleave new cards among reviews so a round never feels like a wall of unknowns.
   const q = r.due.slice(0, ROUND), f = fresh.slice(0, ROUND - Math.min(q.length, ROUND - Math.min(3, fresh.length)));
@@ -339,12 +395,13 @@ function buildQueue(topic, chosen) {
 }
 
 async function start(topic, replace, early) {
+  const fromView = view, token = ++startToken;
   if (rwkvConfig.enabled) {
     await scoreRWKV();
-    if (view === 'study' || !sheet.hidden) return;
+    if (token !== startToken || view !== fromView || view === 'study' || !sheet.hidden) return;
   }
   const chosen = !!topic || !!early, q = buildQueue(topic, chosen);
-  if (!q.length) return toast(topic ? 'No cards in this topic yet' : 'Nothing ready');
+  if (!q.length) return toast(rwkvActive() && dailyRemaining() === 0 ? 'Daily review limit reached' : topic && deck.some(c => inTopic(c, topic)) ? 'Cards are on cooldown — try again in a moment' : topic ? 'No cards in this topic yet' : 'Nothing ready');
   nav({ v: 'study' }, replace);
   view = 'study';
   round = { shown: 0, pct: 0, topic, chosen, queue: q, size: q.length, done: 0, xp: 0, combo: 0, best: 0, right: 0, startLevel: levelOf(st.xp), again: new Set() };
@@ -363,7 +420,7 @@ function draw() {
     <div class="bar"><button class="x" aria-label="End round">×</button><div class="progress"><i style="width:${round.pct || 0}%"></i></div><button class="flag ${c.flagged ? 'on' : ''}" aria-label="Flag this card as poorly written" aria-pressed="${!!c.flagged}">⚑</button><div class="xp">${round.shown} xp</div></div>
     <div class="strip"><span>Goal ${Math.min(st.goalDay === day() ? st.goalCount : 0, R$.DAILY_GOAL)}/${R$.DAILY_GOAL}</span><span class="combo ${round.combo >= 3 ? 'on' : ''}">MOMENTUM ×${mult().toFixed(2)}</span>${R$.isHappy(day()) ? '<span class="happy">2× HAPPY HOUR</span>' : ''}<span>Pot <b>${(st.pot || R$.POT_START).toLocaleString()}</b></span></div>
     <div class="card ${round.gilded ? 'gilded' : ''} ${round.flipped ? '' : 'enter'}">
-      <div class="t">${round.gilded ? 'Gilded · ×5 xp' : esc(c.topic)}${!s ? ' · new' : rwkvActive() ? ` · recall ${Math.round((rwkvScores[c.id] ?? 0) * 100)}%` : s.due > Date.now() ? ` · ahead, due in ${fmt(s.due - Date.now())}` : ''}</div>
+      <div class="t">${round.gilded ? 'Gilded · ×5 xp' : esc(c.topic)}${!s ? ' · new' : rwkvActive() ? (rwkvScores[c.id] != null ? ` · recall ${Math.round(rwkvScores[c.id] * 100)}%` : '') : s.due > Date.now() ? ` · ahead, due in ${fmt(s.due - Date.now())}` : ''}</div>
       <div class="q serif">${md(c.q)}</div>
       ${round.flipped ? `<div class="a serif">${md(c.a)}</div>${c.explanation ? `<div class="ex">${md(c.explanation)}</div>` : ''}` : '<div class="tap">tap to reveal</div>'}
     </div>
@@ -384,9 +441,9 @@ function draw() {
 const mult = () => R$.momentum(round.combo);
 
 function grade(g) {
-  if (round.busy) return;
+  if (!round || round.busy) return;
   const c = round.card, wasNew = !st.reviews[c.id];
-  const ts = Date.now(), shown = round.shownAt || ts, duration = Math.min(3600000, Math.max(0, ts - shown));
+  const ts = Date.now(), shown = Math.min(ts, round.shownAt || ts), duration = Math.min(3600000, Math.max(0, ts - shown));
   st.reviews[c.id] = review(st.reviews[c.id] || {}, g, ts);
   st.outbox.push({ id: c.id, grade: g, ts, duration, shown, state: st.reviews[c.id] });
   mergeHistory([[c.id, ts, g, duration, shown]]);
@@ -410,9 +467,9 @@ function grade(g) {
   if (!rwkvActive() && g === 1 && !round.again.has(c.id)) { round.again.add(c.id); round.queue.push(c); round.size++ }
   else if (g > 1) round.right++;
   round.done++;
-  save(); sync();
+  touchStats(); save(); sync();
   round.busy = true;
-  app.querySelector('.card').classList.add('leave');
+  app.querySelector('.card')?.classList.add('leave');
   app.querySelector('.dock')?.classList.add('leave');
   const current = round;
   const advance = async () => {
@@ -420,7 +477,7 @@ function grade(g) {
       await scoreRWKV();
       if (round !== current) return;
       // Recompute every answer: shared deck/user state can change every score.
-      round.queue = buildQueue(round.topic, false).slice(0, Math.max(0, round.size - round.done));
+      round.queue = buildQueue(round.topic, round.chosen).slice(0, Math.max(0, round.size - round.done));
     }
     if (round !== current) return;
     round.busy = false; next();
@@ -428,10 +485,12 @@ function grade(g) {
   later(advance, 170);
 }
 
-let autoplay;
+let autoplay, summaryId = 0;
 function summary() {
+  const R = round, sid = ++summaryId;
+  round = null;
   nav({ v: 'summary' }, true); view = 'summary';
-  const R = round, acc = R.done ? Math.round(100 * R.right / R.done) : 0, goal = st.goalDay === day() ? st.goalCount : 0;
+  const acc = R.done ? Math.round(100 * R.right / R.done) : 0, goal = st.goalDay === day() ? st.goalCount : 0;
   app.innerHTML = `<div class="summary">
     <div class="label" style="margin:0">Round complete</div>
     <h2 class="serif">${acc >= 90 ? 'Superb' : acc >= 70 ? 'Well played' : 'Good work'}</h2>
@@ -452,24 +511,30 @@ function summary() {
     const sym = () => R$.SYMBOLS[Math.random() * R$.SYMBOLS.length | 0];
     reels.forEach((el, i) => {
       el.classList.add('spin');
-      const tick = setInterval(() => el.querySelectorAll('i').forEach(x => x.textContent = sym()), i === 2 ? 90 : 70);
+      const tick = setInterval(() => {
+        if (view !== 'summary' || sid !== summaryId) { clearInterval(tick); return }
+        el.querySelectorAll('i').forEach(x => x.textContent = sym());
+      }, i === 2 ? 90 : 70);
       setTimeout(() => {
         clearInterval(tick); el.classList.remove('spin');
-        const [a, b, c] = el.querySelectorAll('i');
-        b.textContent = res.reels[i]; a.textContent = res.nearMiss && i === 2 ? '★' : sym(); c.textContent = sym();
-        if (res.nearMiss && i === 2) a.classList.add('tease');
+        if (view === 'summary' && sid === summaryId) {
+          const [a, b, c] = el.querySelectorAll('i');
+          b.textContent = res.reels[i]; a.textContent = res.nearMiss && i === 2 ? '★' : sym(); c.textContent = sym();
+          if (res.nearMiss && i === 2) a.classList.add('tease');
+        }
         if (i === 2) payout();
       }, stops[i]);
     });
     function payout() {
       st.xp += res.xp;
       if (res.jackpot) { st.pot = R$.POT_START; celebrate('JACKPOT', `+${res.xp.toLocaleString()} xp`) }
-      save(); sync();
-      app.querySelector('.slot').classList.add(res.jackpot ? 'win-big' : res.xp >= 100 ? 'win' : 'done');
+      touchStats(); save(); sync();
+      if (view !== 'summary' || sid !== summaryId) return;
+      app.querySelector('.slot')?.classList.add(res.jackpot ? 'win-big' : res.xp >= 100 ? 'win' : 'done');
       cap.textContent = `${res.label} · +${res.xp} xp`;
       pull.hidden = true;
       const L = levelOf(st.xp);
-      if (L > R.startLevel) later(() => { const el = document.getElementById('lvl'); if (el) el.innerHTML = `<p class="levelup">Level ${L} reached</p>` }, 800);
+      if (L > R.startLevel) later(() => { const el = document.getElementById('lvl'); if (el && view === 'summary' && sid === summaryId) el.innerHTML = `<p class="levelup">Level ${L} reached</p>` }, 800);
       if (buildQueue(R.topic, R.chosen).length) { more.hidden = false; countdown() }
     }
   };
@@ -477,14 +542,14 @@ function summary() {
   function countdown() {
     let n = 5;
     const tick = () => {
-      if (view === 'summary' && round === R && !more.hidden) {
+      if (view === 'summary' && sid === summaryId && !more.hidden) {
         if (n === 0) return start(R.topic, true, R.chosen);
         more.textContent = `Next round in ${n--}…`; autoplay = setTimeout(tick, 1000);
       }
     };
     tick();
     const stop = () => { clearTimeout(autoplay); more.textContent = 'Another round' };
-    app.querySelector('.summary').addEventListener('click', stop, { once: true });
+    app.querySelector('.summary')?.addEventListener('click', stop, { once: true });
   }
   more.onclick = () => { clearTimeout(autoplay); start(R.topic, true, R.chosen) };
   document.getElementById('done').onclick = () => { clearTimeout(autoplay); goBack() };
@@ -493,11 +558,11 @@ function summary() {
 /* ---------- Add ---------- */
 /* ---------- Library ---------- */
 let lib = { q: '', topic: '', filter: 'all', sort: 'topic', selecting: false, sel: new Set() }, searchTimer;
-const status = c => { const s = st.reviews[c.id]; if (s && rwkvActive()) return ready().due.some(x => x.id === c.id) ? 'ready' : 'recall ' + Math.round((rwkvScores[c.id] ?? 0) * 100) + '%'; return !s ? 'new' : s.due <= Date.now() ? 'ready' : 'in ' + fmt(s.due - Date.now()) };
+const status = (c, dueIds) => { const s = st.reviews[c.id]; if (s && rwkvActive()) return (dueIds ? dueIds.has(c.id) : ready().due.some(x => x.id === c.id)) ? 'ready' : rwkvScores[c.id] != null ? 'recall ' + Math.round(rwkvScores[c.id] * 100) + '%' : 'studied'; return !s ? 'new' : s.due <= Date.now() ? 'ready' : 'in ' + fmt(s.due - Date.now()) };
 const recallOf = c => { if (rwkvActive()) return rwkvScores[c.id] ?? null; const s = st.reviews[c.id]; return s ? retrievability((Date.now() - s.last) / 864e5, s.s) : null };
 const FILTERS = {
   all: ['All', () => true],
-  due: ['Ready', c => rwkvActive() ? ready().due.some(x => x.id === c.id) : st.reviews[c.id]?.due <= Date.now()],
+  due: ['Ready', (c, dueIds) => rwkvActive() ? dueIds.has(c.id) : st.reviews[c.id]?.due <= Date.now()],
   new: ['New', c => !st.reviews[c.id]],
   struggling: ['Struggling', c => (st.reviews[c.id]?.lapses || 0) >= 2],
   flagged: ['⚑ Flagged', c => c.flagged],
@@ -533,10 +598,11 @@ function library() {
   round = null; view = 'library';
   const q = lib.q.toLowerCase();
   if (lib.topic && !deck.some(c => inTopic(c, lib.topic))) lib.topic = '';
+  const dueIds = rwkvActive() ? new Set(ready().due.map(x => x.id)) : null;
   const scoped = deck.filter(c => inTopic(c, lib.topic) && (!q || (c.q + '\n' + c.a + '\n' + (c.explanation || '')).toLowerCase().includes(q)));
-  const counts = Object.fromEntries(Object.entries(FILTERS).map(([k, [, f]]) => [k, scoped.filter(f).length]));
+  const counts = Object.fromEntries(Object.entries(FILTERS).map(([k, [, f]]) => [k, scoped.filter(c => f(c, dueIds)).length]));
   if (lib.filter !== 'all' && !counts[lib.filter]) lib.filter = 'all';
-  const cs = scoped.filter(FILTERS[lib.filter][1]).sort(SORTS[lib.sort][1]);
+  const cs = scoped.filter(c => FILTERS[lib.filter][1](c, dueIds)).sort(SORTS[lib.sort][1]);
   // Only cards on screen can stay selected, so a bulk action never touches hidden cards.
   const shown = new Set(cs.map(c => c.id));
   for (const id of lib.sel) if (!shown.has(id)) lib.sel.delete(id);
@@ -548,7 +614,7 @@ function library() {
     html += `<button class="row ${lib.selecting ? 'pick' : ''} ${on ? 'on' : ''}" data-id="${c.id}">
       ${lib.selecting ? `<i class="tick" aria-hidden="true">${on ? '✓' : ''}</i>` : ''}
       <div><div class="serif">${md(c.q.replace(/\s*\n\s*/g, ' '))}</div><small>${md(c.a.replace(/\s*\n\s*/g, ' '))}</small>${grouped ? '' : `<small class="tp">${esc(c.topic)}</small>`}</div>
-      <span>${c.flagged ? '<b class="fl">⚑</b> ' : ''}${status(c)}${r != null ? `<br><em>${Math.round(r * 100)}%${lapses ? ` · ${lapses}×` : ''}</em>` : ''}</span></button>`;
+      <span>${c.flagged ? '<b class="fl">⚑</b> ' : ''}${status(c, dueIds)}${r != null ? `<br><em>${Math.round(r * 100)}%${lapses ? ` · ${lapses}×` : ''}</em>` : ''}</span></button>`;
   }
   const n = lib.sel.size;
   app.innerHTML = `
@@ -661,11 +727,18 @@ function renameTopic(from) {
     e.preventDefault();
     const to = normTopic(f.to.value);
     if (to && to !== from) {
+      const move = t => inTopic({ topic: t }, from) ? to + t.slice(from.length) : t;
+      const nextLinks = [];
+      for (const l of st.links) {
+        const topic = move(l.topic), requires = move(l.requires);
+        const c = checkLink(nextLinks, topic, requires);
+        if (c.error) return toast('Can’t rename: ' + c.error);
+        if (c.warning !== 'already linked') nextLinks.push({ topic, requires });
+      }
       for (const c of deck) if (inTopic(c, from)) c.topic = to + c.topic.slice(from.length);
       st.pending.forEach(c => { if (inTopic(c, from)) c.topic = to + c.topic.slice(from.length) });
       st.ops.push({ kind: 'rename', from, to });
-      const move = t => inTopic({ topic: t }, from) ? to + t.slice(from.length) : t;
-      st.links = st.links.map(l => ({ topic: move(l.topic), requires: move(l.requires) }));
+      st.links = nextLinks;
       if (lib.topic && inTopic({ topic: lib.topic }, from)) lib.topic = to + lib.topic.slice(from.length);
       save(); sync(); toast(`Renamed to ${to}`);
     }
@@ -817,7 +890,7 @@ function openEditor(card) {
     </form>`;
     const f = sheet.querySelector('form');
     // Keep what's typed when switching topic chips.
-    sheet.querySelectorAll('[data-t]').forEach(b => b.onclick = () => { const q = f.q.value, a = f.a.value; topic = b.dataset.t; paint(); f2().q.value = q; f2().a.value = a });
+    sheet.querySelectorAll('[data-t]').forEach(b => b.onclick = () => { const q = f.q.value, a = f.a.value, x = f.x.value; topic = b.dataset.t; paint(); const form = f2(); form.q.value = q; form.a.value = a; form.x.value = x });
     // The sheet is already open, so the import sheet replaces it in the same history entry.
     sheet.querySelector('[data-paste]')?.addEventListener('click', openImport);
     sheet.querySelector('[data-flag]')?.addEventListener('click', e => { editCard(card, { flagged: card.flagged ? 0 : 1 }); e.currentTarget.textContent = card.flagged ? 'Unflag' : '⚑ Flag for rewrite'; toast(card.flagged ? 'Flagged' : 'Unflagged') });
@@ -830,11 +903,13 @@ function openEditor(card) {
     f.onsubmit = async e => {
       e.preventDefault();
       topic = normTopic(f.topic.value.trim() || topic || 'Inbox');
+      const q = f.q.value.trim(), a = f.a.value.trim(), explanation = f.x.value.trim();
+      if (!q || !a) return toast('Enter a question and answer');
       if (card) {
-        editCard(card, { topic, q: f.q.value.trim(), a: f.a.value.trim(), explanation: f.x.value.trim() });
+        editCard(card, { topic, q, a, explanation });
         toast('Saved'); return goBack();
       }
-      queueCard({ topic, q: f.q.value.trim(), a: f.a.value.trim(), explanation: f.x.value.trim(), source: 'app' });
+      queueCard({ topic, q, a, explanation, source: 'app' });
       save(); merge(); localStorage.setItem('bloom-topic', topic);
       refresh(); toast(`Added to ${topic}`); paint(); sync();
     };
@@ -855,16 +930,16 @@ function gate() {
       <form id="k" style="width:100%;display:grid;gap:10px"><input name="k" type="password" autocomplete="current-password" placeholder="Key" required minlength="12"><button class="btn">${claimed ? 'Unlock' : 'Set key'}</button></form></div>`;
     document.getElementById('k').onsubmit = async e => {
       e.preventDefault(); const k = e.target.k.value;
-      if (!claimed) { const r = await fetch('/api/claim', { method: 'POST', body: JSON.stringify({ key: k }) }); if (!r.ok) return toast((await r.json()).error) }
+      if (!claimed) { const r = await fetch('/api/claim', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ key: k }) }); if (!r.ok) return toast((await r.json()).error) }
       apiKey = k; localStorage.setItem('bloom-key', k);
       if (await sync()) home(); else toast('That key didn’t work');
     };
   });
 }
 document.addEventListener('keydown', e => {
-  if (!round?.card || !sheet.hidden || e.target.matches('input,textarea')) return;
+  if (view !== 'study' || !round?.card || round.busy || !sheet.hidden || e.ctrlKey || e.metaKey || e.altKey || e.target.matches('input,textarea,select')) return;
   if (!round.flipped && (e.key === ' ' || e.key === 'Enter')) { e.preventDefault(); round.flipped = true; draw() }
-  else if (round.flipped && '1234'.includes(e.key)) grade(+e.key);
+  else if (round.flipped && e.key.length === 1 && '1234'.includes(e.key)) grade(+e.key);
 });
 // Older caches lack creation dates; refetch everything once to fill them in.
 if (Object.values(st.cards).some(c => c.created == null)) st.since = 0;

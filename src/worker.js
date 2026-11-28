@@ -13,6 +13,36 @@ const id = () => crypto.randomUUID().replace(/-/g, '').slice(0, 12);
 const normTopic = t => (t || '').trim().split(/\s*(?:›|>|::|\/)\s*/).filter(Boolean).join(' › ');
 const getMeta = async (db, k) => (await db.prepare('SELECT v FROM meta WHERE k = ?').bind(k).first())?.v;
 
+const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
+const escapeLike = s => s.replace(/[\\%_]/g, '\\$&');
+const likePrefix = s => escapeLike(s) + ' › %';
+const validState = s => isObj(s) && Number.isFinite(s.s) && s.s > 0 && Number.isFinite(s.d) && s.d >= 1 && s.d <= 10
+  && Number.isSafeInteger(s.last) && s.last > 0 && Number.isFinite(s.due) && s.due > 0
+  && Number.isSafeInteger(s.reps) && s.reps >= 0 && Number.isSafeInteger(s.lapses) && s.lapses >= 0;
+function sanitizeStats(raw) {
+  if (!isObj(raw)) return null;
+  const out = {};
+  for (const k of ['xp', 'streak', 'newCount', 'pot', 'freezes', 'goalCount', 'statsAt']) {
+    if (k in raw && Number.isFinite(raw[k]) && raw[k] >= 0) out[k] = raw[k];
+  }
+  for (const k of ['lastDay', 'newDay', 'goalDay']) {
+    if (k in raw && (raw[k] === null || typeof raw[k] === 'string')) out[k] = raw[k];
+  }
+  if ('goalPaid' in raw && typeof raw.goalPaid === 'boolean') out.goalPaid = raw.goalPaid;
+  if ('wager' in raw) {
+    if (raw.wager === null) out.wager = null;
+    else if (isObj(raw.wager) && Number.isFinite(raw.wager.stake) && Number.isFinite(raw.wager.payout) && Number.isFinite(raw.wager.startStreak)) {
+      out.wager = { stake: raw.wager.stake, payout: raw.wager.payout, startStreak: raw.wager.startStreak };
+    }
+  }
+  return out;
+}
+async function batchAll(db, stmts) {
+  const out = [];
+  for (let i = 0; i < stmts.length; i += 100) out.push(...await db.batch(stmts.slice(i, i + 100)));
+  return out;
+}
+
 const worker = {
   async fetch(req, env) {
     const url = new URL(req.url), path = url.pathname.replace(/\/+$/, ''), db = env.DB, M = req.method;
@@ -24,6 +54,7 @@ const worker = {
       if (origin && origin !== url.origin) return json({error:'origin not allowed'},403);
       const hash = await sha(token);
       if (hash !== await getMeta(db,'mcp_key_hash') && hash !== await getMeta(db,'key_hash')) return unauthorized();
+      if (M !== 'POST') return new Response(JSON.stringify({error:'method not allowed'}), {status:405, headers:{'content-type':'application/json',allow:'POST'}});
       return serveMcp(req, (apiPath, method='GET', payload) => worker.fetch(new Request(url.origin+'/api'+apiPath, {method,headers:{'content-type':'application/json'},body:payload === undefined ? undefined : JSON.stringify(payload)}), {...env,[MCP_INTERNAL]:true}));
     }
     if (!path.startsWith('/api')) return env.ASSETS.fetch(req);
@@ -33,8 +64,9 @@ const worker = {
     if (path === '/api/status') return json({ claimed: !!keyHash });
     if (path === '/api/claim' && M === 'POST') {
       if (keyHash) return json({ error: 'already claimed' }, 409);
-      if (!body?.key || body.key.length < 12) return json({ error: 'key must be at least 12 characters' }, 400);
-      await db.prepare('INSERT INTO meta (k, v) VALUES (?, ?)').bind('key_hash', await sha(body.key)).run();
+      if (typeof body?.key !== 'string' || body.key.trim().length < 12) return json({ error: 'key must be at least 12 characters' }, 400);
+      const r = await db.prepare('INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)').bind('key_hash', await sha(body.key)).run();
+      if (!r.meta.changes) return json({ error: 'already claimed' }, 409);
       return json({ ok: true });
     }
     const auth = req.headers.get('authorization')?.replace(/^Bearer\s+/i, '');
@@ -44,24 +76,30 @@ const worker = {
     if (path === '/api/sync' && M === 'GET') {
       const since = +url.searchParams.get('since') || 0;
       const { results } = await db.prepare('SELECT * FROM cards WHERE updated > ? ORDER BY updated').bind(since).all();
-      const stats = JSON.parse(await getMeta(db, 'stats') || '{}');
+      const stats = sanitizeStats(JSON.parse(await getMeta(db, 'stats') || '{}')) || {};
       const links = await db.prepare('SELECT topic, requires FROM links ORDER BY topic').all();
       return json({ cards: results, stats, links: links.results, now: Date.now() });
     }
 
     if (path === '/api/stats' && M === 'PUT') {
-      const cur = JSON.parse(await getMeta(db, 'stats') || '{}');
-      const next = { ...cur, ...body, xp: Math.max(cur.xp || 0, body.xp || 0) };
+      const incoming = sanitizeStats(body);
+      if (!incoming) return json({ error: 'invalid stats payload' }, 400);
+      const cur = sanitizeStats(JSON.parse(await getMeta(db, 'stats') || '{}')) || {};
+      const curAt = cur.statsAt || 0, inAt = incoming.statsAt || 0;
+      let next;
+      if (inAt > curAt) next = { ...cur, ...incoming };
+      else if (inAt < curAt) next = cur;
+      else next = { ...cur, ...incoming, xp: incoming.wager && !cur.wager ? (incoming.xp ?? cur.xp ?? 0) : Math.max(cur.xp || 0, incoming.xp || 0) };
       await db.prepare('INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v').bind('stats', JSON.stringify(next)).run();
       return json(next);
     }
 
     if (path === '/api/reviews' && M === 'POST') {
       const list = Array.isArray(body) ? body : [];
-      if (list.length > 100 || list.some(r => !r || typeof r.id !== 'string' || !Number.isSafeInteger(r.ts) || r.ts <= 0 || ![1, 2, 3, 4].includes(r.grade) || (r.duration != null && (!Number.isSafeInteger(r.duration) || r.duration < 0 || r.duration > 3600000)) || (r.shown != null && (!Number.isSafeInteger(r.shown) || r.shown <= 0 || r.shown > r.ts)))) return json({ error: 'invalid review batch' }, 400);
+      if (list.length > 100 || list.some(r => !r || typeof r.id !== 'string' || !Number.isSafeInteger(r.ts) || r.ts <= 0 || ![1, 2, 3, 4].includes(r.grade) || !validState(r.state) || (r.duration != null && (!Number.isSafeInteger(r.duration) || r.duration < 0 || r.duration > 3600000)) || (r.shown != null && (!Number.isSafeInteger(r.shown) || r.shown <= 0 || r.shown > r.ts)))) return json({ error: 'invalid review batch' }, 400);
       const now = Date.now();
       if (list.length) await db.batch(list.flatMap(r => [
-        db.prepare(`UPDATE cards SET ${STATE.map(k => `${k} = ?`).join(', ')}, updated = ? WHERE id = ? AND deleted = 0 AND (last IS NULL OR last <= ?)`).bind(...STATE.map(k => r.state?.[k] ?? null), now, r.id, r.ts),
+        db.prepare(`UPDATE cards SET ${STATE.map(k => `${k} = ?`).join(', ')}, updated = ? WHERE id = ? AND deleted = 0 AND (last IS NULL OR last <= ?)`).bind(...STATE.map(k => r.state[k]), now, r.id, r.ts),
         db.prepare('INSERT INTO reviews (card_id, ts, grade, duration, shown) SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM reviews WHERE card_id = ? AND ts = ? AND grade = ?)').bind(r.id, r.ts, r.grade, r.duration ?? null, r.shown ?? null, r.id, r.ts, r.grade),
       ]));
       return json({ ok: true, count: list.length });
@@ -87,12 +125,25 @@ const worker = {
 
     // Moves a topic and its subtopics: "Spanish" → "Languages › Spanish".
     if (path === '/api/topics/rename' && M === 'POST') {
-      const from = body?.from?.trim(), to = normTopic(body?.to);
+      const from = normTopic(body?.from), to = normTopic(body?.to);
       if (!from || !to) return json({ error: 'send {from, to}' }, 400);
-      const r = await db.prepare("UPDATE cards SET topic = ? || substr(topic, ?), updated = ? WHERE deleted = 0 AND (topic = ? OR topic LIKE ?)")
-        .bind(to, from.length + 1, Date.now(), from, from + ' › %').run();
-      // Prerequisite links follow the topics they name.
-      for (const col of ['topic', 'requires']) await db.prepare(`UPDATE OR REPLACE links SET ${col} = ? || substr(${col}, ?) WHERE ${col} = ? OR ${col} LIKE ?`).bind(to, from.length + 1, from, from + ' › %').run();
+      if (from === to) return json({ ok: true, moved: 0 });
+      // Verify remapped prerequisite links preserve the DAG before mutating.
+      const existingLinks = (await db.prepare('SELECT topic, requires FROM links').all()).results;
+      const move = t => (t === from || t.startsWith(from + ' › ')) ? to + t.slice(from.length) : t;
+      const nextLinks = [];
+      for (const l of existingLinks) {
+        const topic = move(l.topic), requires = move(l.requires);
+        const c = checkLink(nextLinks, topic, requires);
+        if (c.error) return json({ error: 'rename would break prerequisite links: ' + c.error }, 409);
+        if (c.warning !== 'already linked') nextLinks.push({ topic, requires });
+      }
+      const prefix = likePrefix(from);
+      const [r] = await db.batch([
+        db.prepare("UPDATE cards SET topic = ? || substr(topic, ?), updated = ? WHERE deleted = 0 AND (topic = ? OR topic LIKE ? ESCAPE '\\')")
+          .bind(to, from.length + 1, Date.now(), from, prefix),
+        ...['topic', 'requires'].map(col => db.prepare(`UPDATE OR REPLACE links SET ${col} = ? || substr(${col}, ?) WHERE ${col} = ? OR ${col} LIKE ? ESCAPE '\\'`).bind(to, from.length + 1, from, prefix)),
+      ]);
       return json({ ok: true, moved: r.meta.changes });
     }
 
@@ -102,7 +153,7 @@ const worker = {
       const list = (Array.isArray(body) ? body : body?.links || [body]).map(l => ({ topic: normTopic(l?.topic), requires: normTopic(l?.requires) }));
       if (!list.length || list.some(l => !l.topic || !l.requires)) return json({ error: 'send {links: [{topic, requires}]}' }, 400);
       if (M === 'DELETE') {
-        await db.batch(list.map(l => db.prepare('DELETE FROM links WHERE topic = ? AND requires = ?').bind(l.topic, l.requires)));
+        await batchAll(db, list.map(l => db.prepare('DELETE FROM links WHERE topic = ? AND requires = ?').bind(l.topic, l.requires)));
         return json({ ok: true, count: list.length });
       }
       // Links must keep the graph acyclic; check each against everything before it.
@@ -115,16 +166,16 @@ const worker = {
         if (c.warning) warnings.push({ ...l, warning: c.warning });
         links.push(l); added.push(l);
       }
-      if (added.length) await db.batch(added.map(l => db.prepare('INSERT OR IGNORE INTO links (topic, requires) VALUES (?, ?)').bind(l.topic, l.requires)));
+      if (added.length) await batchAll(db, added.map(l => db.prepare('INSERT OR IGNORE INTO links (topic, requires) VALUES (?, ?)').bind(l.topic, l.requires)));
       return json({ added, skipped, warnings }, added.length ? 201 : 200);
     }
 
     if (path === '/api/cards' && M === 'GET') {
-      const topic = url.searchParams.get('topic'), q = url.searchParams.get('q');
+      const topic = normTopic(url.searchParams.get('topic')), q = url.searchParams.get('q');
       let sql = 'SELECT id, topic, q, a, explanation, source, reps, due, flagged FROM cards WHERE deleted = 0', args = [];
       if (url.searchParams.get('flagged') === '1') sql += ' AND flagged = 1';
-      if (topic) { sql += ' AND (topic = ? OR topic LIKE ?)'; args.push(topic, topic + ' › %') }
-      if (q) { sql += ' AND (q LIKE ? OR a LIKE ?)'; args.push(`%${q}%`, `%${q}%`) }
+      if (topic) { sql += " AND (topic = ? OR topic LIKE ? ESCAPE '\\')"; args.push(topic, likePrefix(topic)) }
+      if (q) { const pat = `%${escapeLike(q)}%`; sql += " AND (q LIKE ? ESCAPE '\\' OR a LIKE ? ESCAPE '\\')"; args.push(pat, pat) }
       const { results } = await db.prepare(sql + ' ORDER BY topic, created LIMIT 1000').bind(...args).all();
       return json(results);
     }
@@ -137,16 +188,23 @@ const worker = {
       const ids = new Set(existing.map(c => c.id));
       const now = Date.now(), added = [], skipped = [];
       for (const c of list) {
-        const topic = c.topic?.trim().split(/\s*(?:›|>|::|\/)\s*/).filter(Boolean).join(' › ');
-        if (!topic || !c.q?.trim() || !c.a?.trim()) { skipped.push({ ...c, reason: 'needs topic, q and a' }); continue }
+        if (!isObj(c)) { skipped.push({ reason: 'needs topic, q and a' }); continue }
+        const topic = typeof c.topic === 'string' ? normTopic(c.topic) : '';
+        const q = typeof c.q === 'string' ? c.q.trim() : '';
+        const a = typeof c.a === 'string' ? c.a.trim() : '';
+        if (!topic || !q || !a) { skipped.push({ ...c, reason: 'needs topic, q and a' }); continue }
         // Clients may supply their own id so retries are idempotent.
-        if (c.id != null && !/^[\w-]{6,40}$/.test(c.id)) { skipped.push({ id: c.id, q: c.q, reason: 'bad id' }); continue }
-        if (ids.has(c.id)) { skipped.push({ id: c.id, q: c.q, reason: 'already added' }); continue }
-        const k = topic + '\n' + norm(c.q);
-        if (seen.has(k)) { skipped.push({ id: c.id, q: c.q, reason: 'duplicate question in this topic' }); continue }
-        seen.add(k); added.push({ id: c.id || id(), topic, q: c.q.trim(), a: c.a.trim(), explanation: typeof c.explanation === 'string' && c.explanation.trim() || null, source: c.source || null });
+        if (c.id != null && (typeof c.id !== 'string' || !/^[\w-]{6,40}$/.test(c.id))) { skipped.push({ id: c.id, q, reason: 'bad id' }); continue }
+        if (c.id != null && ids.has(c.id)) { skipped.push({ id: c.id, q, reason: 'already added' }); continue }
+        const k = topic + '\n' + norm(q);
+        if (seen.has(k)) { skipped.push({ id: c.id, q, reason: 'duplicate question in this topic' }); continue }
+        let cardId = c.id || id();
+        while (ids.has(cardId)) cardId = id();
+        ids.add(cardId);
+        seen.add(k);
+        added.push({ id: cardId, topic, q, a, explanation: typeof c.explanation === 'string' && c.explanation.trim() || null, source: typeof c.source === 'string' && c.source.trim() || null });
       }
-      if (added.length) await db.batch(added.map(c => db.prepare('INSERT INTO cards (id, topic, q, a, explanation, source, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(c.id, c.topic, c.q, c.a, c.explanation, c.source, now, now)));
+      if (added.length) await batchAll(db, added.map(c => db.prepare('INSERT INTO cards (id, topic, q, a, explanation, source, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(c.id, c.topic, c.q, c.a, c.explanation, c.source, now, now)));
       return json({ added, skipped }, added.length ? 201 : 200);
     }
 
@@ -161,15 +219,29 @@ const worker = {
       if (body.reset) sets.push('s = NULL, d = NULL, last = NULL, due = NULL, reps = 0, lapses = 0');
       if (!sets.length) return json({ error: 'nothing to change' }, 400);
       const now = Date.now(), sql = `UPDATE cards SET ${sets.join(', ')}, updated = ? WHERE id = ? AND deleted = 0`;
-      const res = await db.batch(ids.map(id => db.prepare(sql).bind(...vals, now, id)));
+      const res = await batchAll(db, ids.map(id => db.prepare(sql).bind(...vals, now, id)));
       return json({ ok: true, changed: res.reduce((n, r) => n + r.meta.changes, 0) });
     }
 
     const m = path.match(/^\/api\/cards\/([\w-]+)$/);
     if (m && M === 'PATCH') {
-      const fields = ['topic', 'q', 'a', 'explanation', 'source'].filter(k => typeof body?.[k] === 'string');
-      const values = fields.map(k => body[k].trim());
-      if (body && 'flagged' in body) { fields.push('flagged'); values.push(body.flagged ? 1 : 0) }
+      if (!isObj(body)) return json({ error: 'nothing to update' }, 400);
+      const fields = [], values = [];
+      if ('topic' in body) {
+        const topic = typeof body.topic === 'string' ? normTopic(body.topic) : '';
+        if (!topic) return json({ error: 'topic cannot be empty' }, 400);
+        fields.push('topic'); values.push(topic);
+      }
+      for (const k of ['q', 'a']) if (k in body) {
+        const v = typeof body[k] === 'string' ? body[k].trim() : '';
+        if (!v) return json({ error: `${k} cannot be empty` }, 400);
+        fields.push(k); values.push(v);
+      }
+      for (const k of ['explanation', 'source']) if (k in body) {
+        if (body[k] !== null && typeof body[k] !== 'string') return json({ error: `invalid ${k}` }, 400);
+        fields.push(k); values.push(body[k]?.trim() || null);
+      }
+      if ('flagged' in body) { fields.push('flagged'); values.push(body.flagged ? 1 : 0) }
       if (!fields.length) return json({ error: 'nothing to update' }, 400);
       const r = await db.prepare(`UPDATE cards SET ${fields.map(k => `${k} = ?`).join(', ')}, updated = ? WHERE id = ? AND deleted = 0`).bind(...values, Date.now(), m[1]).run();
       return r.meta.changes ? json({ ok: true }) : json({ error: 'not found' }, 404);

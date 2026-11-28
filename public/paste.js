@@ -46,7 +46,9 @@ function fromLines(src) {
   const rows = [];
   lines.forEach((l, i) => {
     if (!l.trim() || l.startsWith('#')) return; // Anki exports start with #separator: lines
-    const [q, a, topic, explanation] = l.split(sep);
+    const parts = l.split(sep);
+    const [q, a, topic] = parts;
+    const explanation = parts.length > 3 ? parts.slice(3).join(sep) : undefined;
     rows.push({ q, a, topic, explanation, where: 'Line ' + (i + 1) });
   });
   return clean(rows, []);

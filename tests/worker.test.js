@@ -22,4 +22,6 @@ test('browser worker incremental answers match full replay; reset and rename reb
  close(await run(reset,next),replay(reset,[next.at(-1)]));
  const renamed=reset.map(c=>({...c,topic:'Renamed'}));
  close(await run(renamed,next),replay(renamed,[next.at(-1)]));
+ const withNew=[...renamed,{id:'c',topic:'BrandNew',created:now,reps:0}];
+ close(await run(withNew,next),replay(withNew,[next.at(-1)]));
 });
