@@ -22,12 +22,12 @@ function build(ctx) {
   for (const t of ctx.topics()) t.split(' › ').forEach((_, i, a) => paths.add(a.slice(0, i + 1).join(' › ')));
   const nodes = [...paths].sort((a, b) => a.localeCompare(b)).map(path => {
     const cs = cards.filter(c => ctx.inTopic(c, path)), studied = cs.filter(c => states[c.id]);
-    const rs = studied.map(c => ctx.recallOf ? ctx.recallOf(c) : retrievability((now - states[c.id].last) / DAY, states[c.id].s));
+    const scored = studied.map(c => ({ c, r: ctx.recallOf ? ctx.recallOf(c) : retrievability((now - states[c.id].last) / DAY, states[c.id].s) })).filter(x => x.r != null);
     return {
       path, depth: path.split(' › ').length - 1, total: cs.length, studied: studied.length,
       mature: studied.filter(c => states[c.id].s >= 21).length,
-      recall: rs.length ? rs.reduce((a, b) => a + b, 0) / rs.length : null,
-      weakest: studied.map((c, i) => ({ c, r: rs[i] })).sort((a, b) => a.r - b.r).slice(0, 3),
+      recall: scored.length ? scored.reduce((a, b) => a + b.r, 0) / scored.length : null,
+      weakest: scored.sort((a, b) => a.r - b.r).slice(0, 3),
     };
   });
   return { nodes, byPath: new Map(nodes.map(n => [n.path, n])) };

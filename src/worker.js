@@ -24,6 +24,7 @@ const worker = {
       if (origin && origin !== url.origin) return json({error:'origin not allowed'},403);
       const hash = await sha(token);
       if (hash !== await getMeta(db,'mcp_key_hash') && hash !== await getMeta(db,'key_hash')) return unauthorized();
+      if (M !== 'POST') return new Response(JSON.stringify({error:'method not allowed'}), {status:405, headers:{'content-type':'application/json',allow:'POST'}});
       return serveMcp(req, (apiPath, method='GET', payload) => worker.fetch(new Request(url.origin+'/api'+apiPath, {method,headers:{'content-type':'application/json'},body:payload === undefined ? undefined : JSON.stringify(payload)}), {...env,[MCP_INTERNAL]:true}));
     }
     if (!path.startsWith('/api')) return env.ASSETS.fetch(req);

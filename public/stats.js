@@ -74,7 +74,8 @@ function render(ctx) {
   if (!daySet.has(d)) d -= DAY;
   while (daySet.has(d)) { current++; d -= DAY }
   const studied = scoped.filter(c => states[c.id]);
-  const recallNow = studied.length ? Math.round(100 * studied.reduce((s, c) => s + (ctx.recallOf ? ctx.recallOf(c) : retrievability((now - states[c.id].last) / DAY, states[c.id].s)), 0) / studied.length) : null;
+  const recalls = studied.map(c => ctx.recallOf ? ctx.recallOf(c) : retrievability((now - states[c.id].last) / DAY, states[c.id].s)).filter(r => r != null);
+  const recallNow = recalls.length ? Math.round(100 * recalls.reduce((s, r) => s + r, 0) / recalls.length) : null;
   const added = scoped.filter(c => (c.created ?? 0) >= from).length;
   const newSeen = range.filter(r => r.first).length;
 
@@ -109,7 +110,7 @@ function render(ctx) {
 
     ${panel('Activity', 'Reviews per day', heatmap(range, from, now, W))}
     ${panel('Reviews', spanDays > 120 ? 'Per week' : 'Per day', reviewsChart(range, from, now, spanDays, W))}
-    ${panel('Retention over time', 'Weekly share of scheduled reviews recalled', retentionChart(graded, W))}
+    ${panel('Retention over time', 'Weekly share of scheduled reviews recalled', retentionChart(graded, W, ctx.retention ?? 0.9))}
     ${ctx.rwkv ? '<p class="sub">RWKV recall predictions are shown above. Maturity, stability and difficulty below retain the FSRS baseline; scheduled due dates do not drive RWKV reviews.</p>' : panel('Forecast', 'Cards coming due over the next 30 days', forecast(scoped, states, now, W))}
     ${panel('Card maturity', `${scoped.length} cards`, maturity(groups, W))}
     ${panel('Answer buttons', 'Share of each grade in this range', buttons(range, W))}
@@ -182,7 +183,7 @@ function reviewsChart(range, from, now, spanDays, W) {
     + table([weekly ? 'Week of' : 'Day', 'Reviews', 'New'], buckets.filter(b => b.all).reverse().map(b => [dateLabel(b.t), b.all, b.fresh]));
 }
 
-function retentionChart(graded, W) {
+function retentionChart(graded, W, target = 0.9) {
   const weeks = new Map();
   for (const r of graded) { const k = startOfDay(r.ts) - ((new Date(r.ts).getDay() + 6) % 7) * DAY; const w = weeks.get(k) || { n: 0, ok: 0 }; w.n++; if (r.grade > 1) w.ok++; weeks.set(k, w) }
   const pts = [...weeks.entries()].sort((a, b) => a[0] - b[0]).filter(([, w]) => w.n >= 5);
@@ -191,7 +192,8 @@ function retentionChart(graded, W) {
   const x = i => left + 4 + (i / (pts.length - 1)) * plotW, y = v => H - ((v - lo) / (100 - lo)) * H;
   let svg = '';
   for (const t of [lo, (lo + 100) / 2, 100]) svg += `<line x1="${left}" x2="${W}" y1="${y(t)}" y2="${y(t)}" stroke="${GRID}"/><text x="${left - 6}" y="${y(t) + 4}" text-anchor="end" class="tick">${t}%</text>`;
-  svg += `<line x1="${left}" x2="${W}" y1="${y(90)}" y2="${y(90)}" stroke="${MUTED}" stroke-opacity=".5"/><text x="${W}" y="${y(90) - 5}" text-anchor="end" class="tick">target 90%</text>`;
+  const tp = Math.round(target * 100);
+  svg += `<line x1="${left}" x2="${W}" y1="${y(tp)}" y2="${y(tp)}" stroke="${MUTED}" stroke-opacity=".5"/><text x="${W}" y="${y(tp) - 5}" text-anchor="end" class="tick">target ${tp}%</text>`;
   const vals = pts.map(([, w]) => 100 * w.ok / w.n);
   svg += `<polyline points="${vals.map((v, i) => `${x(i)},${y(v)}`).join(' ')}" fill="none" stroke="${ACCENT}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
   const li = vals.length - 1;

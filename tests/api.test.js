@@ -42,4 +42,8 @@ test('MCP smoke: discovery, rules, validation, add and in-place edit through the
  await invoke('update_card',{id,changes:{a:'Corrected fact',flagged:false}});
  const found=await invoke('search_cards',{query:'MCP smoke question'});assert.equal(found.items[0].a,'Corrected fact');assert.equal(found.items[0].id,id);
  const noConfirm=await rpc('tools/call',{name:'delete_cards',arguments:{ids:[id]}});assert.equal(noConfirm.isError,true);
+ for (const method of ['GET','DELETE']) {
+  const res=await worker.fetch(new Request('https://bloom.test/mcp',{method,headers:{authorization:'Bearer test-only-fixture-key',accept:'text/event-stream'}}),{DB});
+  assert.equal(res.status,405);assert.equal(res.headers.get('allow'),'POST');
+ }
 });
