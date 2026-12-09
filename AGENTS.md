@@ -115,8 +115,18 @@ most (not enforced). Leave it out when the answer speaks for itself, and never
 just restate the answer. Keep the answer itself short; the explanation is not
 a place to hide a second fact to memorise.
 
-Formatting: `**bold**`, `*italic*`, `` `code` `` and line breaks render. Keep
-it plain otherwise.
+Formatting: `**bold**`, `*italic*`, `` `code` ``, line breaks and images render.
+Keep it plain otherwise.
+
+**Images (front of card).** Put `![alt text describing the image](https://…)`
+on its own line in `q` when identifying something in a picture is the point
+(maps, diagrams, specimens). Only `https://` URLs and same-origin paths
+(`/…`) render; `http:`, `data:` and protocol-relative URLs stay literal.
+Write real alt text describing what to identify, keep the image essential to
+the question (don't decorate), and give the image's source in `source`.
+Images in `a`/`explanation` render the same way, after the reveal. URLs must
+not contain spaces or `)`. There is no upload endpoint yet — link to a stable
+https image (e.g. Wikimedia Commons) or ask the owner to add one.
 
 **Good**: `Q: In FSRS, what does a card's stability measure?`
 `A: Days until recall probability falls to 90%`

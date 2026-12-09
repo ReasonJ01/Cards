@@ -241,6 +241,11 @@ select { width: 100%; font: inherit; font-size: 15px; color: var(--ink); backgro
 .card .ex code { font-size: .9em }
 .xbox { min-height: 60px; font-size: 15px }
 
+/* Card images: ![alt](https://…) rendered by markdown.js */
+.card img.card-img { display: block; width: auto; max-width: 100%; max-height: 38dvh; margin: 14px auto; border-radius: 16px; border: 1px solid var(--line); background: var(--bg); object-fit: contain }
+.card .a img.card-img, .card .ex img.card-img { max-height: 30dvh }
+.row img.card-img { display: inline-block; vertical-align: middle; width: auto; max-width: 72px; max-height: 44px; margin: 0 6px 0 0; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); object-fit: cover }
+
 /* Library: filters, sort, selection, bulk actions */
 .chip b { font-weight: 600; margin-left: 3px; opacity: .8 }
 .libmeta { display: flex; justify-content: space-between; align-items: center; margin: 12px 4px 4px; color: var(--muted); font-size: 13px }
