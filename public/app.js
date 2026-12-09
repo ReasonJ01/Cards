@@ -2,6 +2,7 @@ import { review, preview, retrievability } from './fsrs.js';
 import { stats } from './stats.js';
 import { map } from './map.js';
 import { parsePaste, normTopic, normQ } from './paste.js';
+import { esc, md } from './markdown.js';
 import { checkLink } from './dag.js';
 import * as R$ from './rewards.js';
 import { settingsOf, selectCards } from './rwkv-scheduler.js';
@@ -158,8 +159,6 @@ async function syncOnce() {
 
 let deck = [];
 const day = (t = Date.now()) => new Date(t - new Date().getTimezoneOffset() * 6e4).toISOString().slice(0, 10);
-const esc = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-const md = s => esc(s).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/\*(.+?)\*/g, '<i>$1</i>').replace(/\n/g, '<br>');
 const fmt = ms => { const m = ms / 6e4; return m < 60 ? Math.max(1, Math.round(m)) + 'm' : m < 1440 ? Math.round(m / 60) + 'h' : m < 43200 ? Math.round(m / 1440) + 'd' : m < 525600 ? Math.round(m / 43200) + 'mo' : (m / 525600).toFixed(1) + 'y' };
 const inTopic = (c, t) => !t || c.topic === t || c.topic.startsWith(t + ' › ');
 const topics = () => [...new Set(deck.map(c => c.topic))].sort();
@@ -712,7 +711,7 @@ Rules (from Woźniak's "Twenty Rules of Formulating Knowledge"):
 - Keep wording short. Keep each card's topic unless it's clearly wrong.
 - Keep or add an optional "explanation", shown after the answer: why it's true, a mnemonic, or a common mix-up. Aim for one or two sentences (roughly 250 characters at most). Leave it out when the answer speaks for itself, and never just restate the answer.
 - If a card is fine as it is, keep it unchanged; if it's not worth keeping, leave it out.
-- **bold**, *italic* and \`code\` render; otherwise plain text.
+- **bold**, *italic*, \`code\`, line breaks and ![alt](https://…) images render; otherwise plain text. Keep any image markdown already on a card.
 
 Reply with only this JSON in a code block, nothing else:
 {"cards":[{"topic":"…","q":"…","a":"…","explanation":"… or omit"}]}
@@ -732,7 +731,7 @@ Rules (from Woźniak's "Twenty Rules of Formulating Knowledge"):
 - Make cards both ways when both directions matter (word → meaning and meaning → word).
 - Keep wording short. Only cover what I've learned or asked about; don't pad.
 - Optionally add an "explanation", shown after the answer: why it's true, a mnemonic, or a common mix-up. Aim for one or two sentences (roughly 250 characters at most). Leave it out when the answer speaks for itself, and never just restate the answer.
-- **bold**, *italic* and \`code\` render; otherwise plain text.
+- **bold**, *italic*, \`code\`, line breaks and ![alt](https://…) images render; otherwise plain text. Keep any image markdown already on a card.
 
 Topics are paths, most general first, joined with " › ", in Title Case, 2–3 levels deep.
 ${ts.length ? `Reuse one of my existing topics where it fits:\n${ts.map(t => '- ' + t).join('\n')}` : 'I have no topics yet, so choose sensible ones.'}
@@ -809,7 +808,7 @@ function openEditor(card) {
       <div style="display:flex;justify-content:space-between;align-items:center"><span class="serif" style="font-size:20px">${card ? 'Edit card' : 'New card'}</span><span>${card ? '' : '<button type="button" class="chip" data-paste>Paste many</button> '}<button type="button" class="chip" data-close>${card ? 'Cancel' : 'Done'}</button></span></div>
       <div class="chips">${[...new Set([topic, ...topics()].filter(Boolean))].map(t => `<button type="button" class="chip ${t === topic ? 'on' : ''}" data-t="${esc(t)}">${esc(t)}</button>`).join('')}<button type="button" class="chip" data-new>+ topic</button></div>
       <input name="topic" placeholder="New topic" ${topic ? 'hidden' : ''} value="${esc(topic)}">
-      <textarea name="q" placeholder="Question" required>${card ? esc(card.q) : ''}</textarea>
+      <textarea name="q" placeholder="Question — image: ![alt text](https://…) on its own line" required>${card ? esc(card.q) : ''}</textarea>
       <textarea name="a" placeholder="Answer" required>${card ? esc(card.a) : ''}</textarea>
       <textarea name="x" class="xbox" placeholder="Explanation (optional) — why it's true, a mnemonic, a common mix-up">${card ? esc(card.explanation || '') : ''}</textarea>
       <button class="btn">${card ? 'Save' : 'Add card'}</button>
